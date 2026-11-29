@@ -2,12 +2,17 @@ use anyhow::{bail, Context, Result};
 use once_cell::sync::Lazy;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
-use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_WRITE};
 use winreg::RegKey;
 
 pub const STARTUP_LINK_NAME: &str = "AutoKey-Rust.lnk";
@@ -29,6 +34,8 @@ const LEGACY_CSHARP_RUN_VALUE: &str = "AutoKey";
 
 static STATUS_CACHE: Lazy<Mutex<Option<(Instant, AutostartStatus)>>> =
     Lazy::new(|| Mutex::new(None));
+static STATUS_REFRESHING: AtomicBool = AtomicBool::new(false);
+static OPERATION_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutostartStatus {
@@ -47,20 +54,31 @@ pub enum AutostartBackend {
     ElevatedScheduledTask,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 struct ShortcutInfo {
     target: PathBuf,
     arguments: String,
     working_dir: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 struct ScheduledTaskInfo {
     target: PathBuf,
     arguments: String,
     working_dir: PathBuf,
     run_level: String,
     state: String,
+    execution_time_limit: String,
+    disallow_start_on_batteries: bool,
+    stop_on_batteries: bool,
+}
+
+impl ScheduledTaskInfo {
+    fn has_resident_settings(&self) -> bool {
+        matches!(self.execution_time_limit.as_str(), "PT0S" | "PT0M" | "PT0H")
+            && !self.disallow_start_on_batteries
+            && !self.stop_on_batteries
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -70,11 +88,14 @@ struct StartupManager {
     arguments: String,
     working_dir: PathBuf,
     task_name: String,
+    isolated: bool,
 }
 
 impl StartupManager {
     fn current() -> Result<Self> {
-        let appdata = std::env::var_os("AUTOKEY_APPDATA_ROOT")
+        let override_root = std::env::var_os("AUTOKEY_APPDATA_ROOT");
+        let isolated = override_root.is_some();
+        let appdata = override_root
             .or_else(|| std::env::var_os("APPDATA"))
             .context("APPDATA 未设置")?;
         let target_path = std::env::current_exe().context("无法确定程序路径")?;
@@ -88,13 +109,68 @@ impl StartupManager {
             arguments: STARTUP_ARGUMENT.to_owned(),
             working_dir,
             task_name: scheduled_task_name(),
+            isolated,
         })
     }
 
     fn status(&self) -> Result<AutostartStatus> {
         let shortcut = read_shortcut_info(&self.link_path)?;
-        let task = read_scheduled_task(&self.task_name)?;
-        Ok(self.status_from_info(shortcut, startup_folder_disabled(), task))
+        let task = self.read_task()?;
+        Ok(self.status_from_info(shortcut, self.shortcut_disabled(), task))
+    }
+
+    fn read_task(&self) -> Result<Option<ScheduledTaskInfo>> {
+        if self.isolated {
+            return Ok(None);
+        }
+        read_scheduled_task(&self.task_name)
+    }
+
+    fn shortcut_disabled(&self) -> bool {
+        !self.isolated && startup_folder_disabled()
+    }
+
+    fn matches_shortcut(&self, shortcut: &ShortcutInfo) -> bool {
+        same_path(&shortcut.target, &self.target_path)
+            && shortcut
+                .arguments
+                .trim()
+                .eq_ignore_ascii_case(&self.arguments)
+            && same_path(&shortcut.working_dir, &self.working_dir)
+    }
+
+    fn matches_task(&self, task: &ScheduledTaskInfo) -> bool {
+        same_path(&task.target, &self.target_path)
+            && task.arguments.trim().eq_ignore_ascii_case(&self.arguments)
+            && same_path(&task.working_dir, &self.working_dir)
+            && task.run_level.eq_ignore_ascii_case("Highest")
+    }
+
+    fn refresh_status(&self) -> Result<AutostartStatus> {
+        let shortcut = read_shortcut_info(&self.link_path)?;
+        let mut task = self.read_task()?;
+        if task
+            .as_ref()
+            .is_some_and(|task| self.matches_task(task) && !task.has_resident_settings())
+        {
+            if current_process_is_elevated() {
+                repair_scheduled_task_settings(self)?;
+                task = self.read_task()?;
+                if !task
+                    .as_ref()
+                    .is_some_and(|task| self.matches_task(task) && task.has_resident_settings())
+                {
+                    bail!("开机启动计划任务的常驻设置验证失败");
+                }
+                crate::logging::log_event(
+                    "autostart",
+                    "repaired resident task settings: unlimited runtime; battery allowed",
+                );
+            } else {
+                crate::logging::log_error("autostart", &"existing startup task has runtime/battery limits; launch this executable as administrator once to repair");
+            }
+        }
+        Ok(self.status_from_info(shortcut, self.shortcut_disabled(), task))
     }
 
     fn status_from_info(
@@ -103,18 +179,10 @@ impl StartupManager {
         disabled_by_windows: bool,
         task: Option<ScheduledTaskInfo>,
     ) -> AutostartStatus {
-        let shortcut_enabled = !disabled_by_windows
-            && info.is_some_and(|info| {
-                same_path(&info.target, &self.target_path)
-                    && info.arguments.trim().eq_ignore_ascii_case(&self.arguments)
-                    && same_path(&info.working_dir, &self.working_dir)
-            });
+        let shortcut_enabled =
+            !disabled_by_windows && info.is_some_and(|info| self.matches_shortcut(&info));
         let task_enabled = task.is_some_and(|task| {
-            same_path(&task.target, &self.target_path)
-                && task.arguments.trim().eq_ignore_ascii_case(&self.arguments)
-                && same_path(&task.working_dir, &self.working_dir)
-                && task.run_level.eq_ignore_ascii_case("Highest")
-                && !task.state.eq_ignore_ascii_case("Disabled")
+            self.matches_task(&task) && !task.state.eq_ignore_ascii_case("Disabled")
         });
         let backend = if task_enabled {
             Some(AutostartBackend::ElevatedScheduledTask)
@@ -135,40 +203,76 @@ impl StartupManager {
     }
 
     fn set_enabled(&self, enabled: bool) -> Result<AutostartStatus> {
-        cleanup_previous_registry_autostart()?;
+        let shortcut = read_shortcut_info(&self.link_path)?;
+        let task = self.read_task()?;
+        let current =
+            self.status_from_info(shortcut.clone(), self.shortcut_disabled(), task.clone());
         if enabled {
-            let current = self.status()?;
-            let elevated = current_process_is_elevated();
+            let elevated = !self.isolated && current_process_is_elevated();
             let desired_backend = desired_backend(elevated);
-            if current.backend == Some(desired_backend)
-                || (!elevated && current.backend == Some(AutostartBackend::ElevatedScheduledTask))
-            {
-                return Ok(current);
-            }
-            if elevated {
-                remove_matching_shortcut(&self.link_path, &self.target_path)?;
-                write_scheduled_task(
-                    &self.task_name,
-                    &self.target_path,
-                    &self.arguments,
-                    &self.working_dir,
-                )?;
-            } else {
-                if let Some(parent) = self.link_path.parent() {
-                    fs::create_dir_all(parent).context("无法创建 Windows 启动文件夹")?;
+            match (desired_backend, current.backend) {
+                (AutostartBackend::ElevatedScheduledTask, _) => {
+                    match task {
+                        Some(task) if self.matches_task(&task) => {
+                            if !task.has_resident_settings() {
+                                repair_scheduled_task_settings(self)?;
+                            }
+                            if task.state.eq_ignore_ascii_case("Disabled") {
+                                change_matching_task(self, true)?;
+                            }
+                        }
+                        Some(_) => bail!("同名开机启动计划任务指向不同的程序或参数，已保留原任务"),
+                        None => write_scheduled_task(
+                            &self.task_name,
+                            &self.target_path,
+                            &self.arguments,
+                            &self.working_dir,
+                        )?,
+                    }
+                    // Keep the shortcut and all legacy Run entries until the task has
+                    // been read back, including its runtime and battery settings.
+                    let verified = self.read_task()?.is_some_and(|task| {
+                        self.matches_task(&task)
+                            && task.has_resident_settings()
+                            && !task.state.eq_ignore_ascii_case("Disabled")
+                    });
+                    if !verified {
+                        bail!("开机启动计划任务写入后验证失败，已保留旧自启入口");
+                    }
+                    self.remove_matching_shortcut()?;
                 }
-                write_shortcut(
-                    &self.link_path,
-                    &self.target_path,
-                    &self.arguments,
-                    &self.working_dir,
-                )?;
-                clear_startup_folder_approval()?;
+                (
+                    AutostartBackend::StartupShortcut,
+                    Some(AutostartBackend::ElevatedScheduledTask),
+                ) => {}
+                (AutostartBackend::StartupShortcut, _) => {
+                    if self.link_path.try_exists()? {
+                        if !shortcut
+                            .as_ref()
+                            .is_some_and(|info| self.matches_shortcut(info))
+                        {
+                            bail!("同名开机启动快捷方式指向不同的程序或参数，已保留原快捷方式");
+                        }
+                    } else {
+                        write_verified_shortcut(self)?;
+                    }
+                    if !self.isolated {
+                        clear_startup_folder_approval()?;
+                    }
+                }
             }
         } else {
-            remove_matching_shortcut(&self.link_path, &self.target_path)?;
-            clear_startup_folder_approval()?;
-            remove_scheduled_task(&self.task_name)?;
+            // Remove the administrator task first: if access is denied, the
+            // ordinary shortcut must not disappear while the toggle reports failure.
+            if task.as_ref().is_some_and(|task| {
+                self.matches_task(task) && !task.state.eq_ignore_ascii_case("Disabled")
+            }) {
+                change_matching_task(self, false)?;
+            }
+            let removed_shortcut = self.remove_matching_shortcut()?;
+            if removed_shortcut && !self.isolated {
+                clear_startup_folder_approval()?;
+            }
         }
 
         let verified = self.status()?;
@@ -181,32 +285,75 @@ impl StartupManager {
                 verified.working_dir.display()
             );
         }
+        if !self.isolated {
+            cleanup_previous_registry_autostart()
+                .context("新自启状态已验证，但清理旧版注册表自启入口失败")?;
+        }
         Ok(verified)
     }
-}
 
-pub fn status() -> Result<AutostartStatus> {
-    StartupManager::current()?.status()
+    fn remove_matching_shortcut(&self) -> Result<bool> {
+        let Some(info) = read_shortcut_info(&self.link_path)? else {
+            return Ok(false);
+        };
+        if self.matches_shortcut(&info) {
+            fs::remove_file(&self.link_path).context("无法删除开机启动快捷方式")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 pub fn is_enabled() -> bool {
+    let mut enabled = false;
     if let Ok(cache) = STATUS_CACHE.lock() {
         if let Some((checked_at, status)) = cache.as_ref() {
+            enabled = status.enabled;
             if checked_at.elapsed() < STATUS_CACHE_TTL {
-                return status.enabled;
+                return enabled;
             }
         }
     }
-    let status = status().unwrap_or_else(|_| unsupported_status());
-    let enabled = status.enabled;
-    if let Ok(mut cache) = STATUS_CACHE.lock() {
-        *cache = Some((Instant::now(), status));
+    // Startup-folder COM and Task Scheduler PowerShell queries can take seconds.
+    // Keep them off the GUI thread, returning the last known value meanwhile.
+    if !STATUS_REFRESHING.swap(true, Ordering::AcqRel) {
+        let spawned = thread::Builder::new()
+            .name("autostart-status".to_owned())
+            .spawn(|| {
+                let _operation = OPERATION_LOCK
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let result = StartupManager::current().and_then(|manager| manager.refresh_status());
+                if let Ok(mut cache) = STATUS_CACHE.lock() {
+                    let status = match result {
+                        Ok(status) => status,
+                        Err(error) => {
+                            crate::logging::log_error("autostart_status", &error);
+                            cache
+                                .as_ref()
+                                .map(|(_, status)| status.clone())
+                                .unwrap_or_else(unsupported_status)
+                        }
+                    };
+                    *cache = Some((Instant::now(), status));
+                }
+                STATUS_REFRESHING.store(false, Ordering::Release);
+            });
+        if let Err(error) = spawned {
+            STATUS_REFRESHING.store(false, Ordering::Release);
+            crate::logging::log_error("autostart_status_worker", &error);
+        }
     }
     enabled
 }
 
-pub fn set_enabled(enabled: bool) -> Result<AutostartStatus> {
-    let status = StartupManager::current()?.set_enabled(enabled)?;
+pub fn toggle_enabled() -> Result<AutostartStatus> {
+    let _operation = OPERATION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let manager = StartupManager::current()?;
+    let enabled = !manager.status()?.enabled;
+    let status = manager.set_enabled(enabled)?;
     if let Ok(mut cache) = STATUS_CACHE.lock() {
         *cache = Some((Instant::now(), status.clone()));
     }
@@ -237,32 +384,19 @@ pub fn startup_link_path_from_appdata(appdata: impl AsRef<Path>) -> PathBuf {
 }
 
 fn read_shortcut_info(path: &Path) -> Result<Option<ShortcutInfo>> {
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(None);
     }
     let script = format!(
         "$s=New-Object -ComObject WScript.Shell; \
          $l=$s.CreateShortcut({}); \
-         Write-Output $l.TargetPath; \
-         Write-Output $l.Arguments; \
-         Write-Output $l.WorkingDirectory",
+         [pscustomobject]@{{target=[string]$l.TargetPath;arguments=[string]$l.Arguments; \
+         working_dir=[string]$l.WorkingDirectory}} | ConvertTo-Json -Compress",
         ps_quote(path)
     );
     let output = run_powershell(&script)?;
-    let lines = output.lines().collect::<Vec<_>>();
-    let target = lines.first().map(|line| line.trim()).unwrap_or_default();
-    if target.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(ShortcutInfo {
-        target: PathBuf::from(target),
-        arguments: lines
-            .get(1)
-            .map(|line| line.trim())
-            .unwrap_or_default()
-            .to_owned(),
-        working_dir: PathBuf::from(lines.get(2).map(|line| line.trim()).unwrap_or_default()),
-    }))
+    let info: ShortcutInfo = serde_json::from_str(&output).context("无法解析启动快捷方式的内容")?;
+    Ok((!info.target.as_os_str().is_empty()).then_some(info))
 }
 
 fn write_shortcut(
@@ -286,14 +420,55 @@ fn write_shortcut(
     run_powershell(&script).map(|_| ())
 }
 
-fn remove_matching_shortcut(link_path: &Path, target_path: &Path) -> Result<()> {
-    let Some(info) = read_shortcut_info(link_path)? else {
-        return Ok(());
-    };
-    if same_path(&info.target, target_path) {
-        fs::remove_file(link_path).context("无法删除开机启动快捷方式")?;
-    }
-    Ok(())
+fn write_verified_shortcut(manager: &StartupManager) -> Result<()> {
+    let startup = manager
+        .link_path
+        .parent()
+        .context("启动快捷方式缺少所在目录")?;
+    fs::create_dir_all(startup).context("无法创建 Windows 启动文件夹")?;
+    // An unfinished .lnk must never be visible to the Startup folder.
+    let staging = startup
+        .parent()
+        .context("Windows 启动文件夹缺少上一级目录")?
+        .join(format!(".autokey-startup-{:016x}", fastrand::u64(..)));
+    fs::create_dir(&staging).context("无法创建启动快捷方式的临时目录")?;
+    let temporary_link = staging.join(STARTUP_LINK_NAME);
+    let result = (|| {
+        write_shortcut(
+            &temporary_link,
+            &manager.target_path,
+            &manager.arguments,
+            &manager.working_dir,
+        )?;
+        if !read_shortcut_info(&temporary_link)?.is_some_and(|info| manager.matches_shortcut(&info))
+        {
+            bail!("新开机启动快捷方式回读与预期不一致");
+        }
+        let source: Vec<u16> = temporary_link
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let destination: Vec<u16> = manager
+            .link_path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: Both strings are NUL-terminated and live throughout the call.
+        // The absence of REPLACE_EXISTING protects a shortcut created during validation.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(source.as_ptr()),
+                PCWSTR(destination.as_ptr()),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .context("无法安装已验证的开机启动快捷方式")
+    })();
+    let _ = fs::remove_file(temporary_link);
+    let _ = fs::remove_dir(staging);
+    result
 }
 
 fn scheduled_task_name() -> String {
@@ -321,30 +496,25 @@ fn scheduled_task_name() -> String {
 
 fn read_scheduled_task(task_name: &str) -> Result<Option<ScheduledTaskInfo>> {
     let script = format!(
-        "$t=Get-ScheduledTask -TaskPath {} -TaskName {} -ErrorAction SilentlyContinue; \
-         if($null -eq $t){{exit 0}}; \
-         $a=$t.Actions | Select-Object -First 1; \
-         Write-Output $a.Execute; \
-         Write-Output $a.Arguments; \
-         Write-Output $a.WorkingDirectory; \
-         Write-Output $t.Principal.RunLevel; \
-         Write-Output $t.State",
+        "try {{$t=Get-ScheduledTask -TaskPath {} -TaskName {} -ErrorAction Stop}} \
+         catch {{if($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*'){{exit 0}}; throw}}; \
+         $actions=@($t.Actions); \
+         $a=if($actions.Count -eq 1){{$actions[0]}}; \
+         [pscustomobject]@{{target=[string]$a.Execute;arguments=[string]$a.Arguments; \
+         working_dir=[string]$a.WorkingDirectory;run_level=[string]$t.Principal.RunLevel; \
+         state=[string]$t.State;execution_time_limit=[string]$t.Settings.ExecutionTimeLimit; \
+         disallow_start_on_batteries=[bool]$t.Settings.DisallowStartIfOnBatteries; \
+         stop_on_batteries=[bool]$t.Settings.StopIfGoingOnBatteries}} | ConvertTo-Json -Compress",
         ps_quote(TASK_PATH),
         ps_quote(task_name)
     );
     let output = run_powershell(&script)?;
-    let lines = output.lines().map(str::trim).collect::<Vec<_>>();
-    let target = lines.first().copied().unwrap_or_default();
-    if target.is_empty() {
+    if output.trim().is_empty() {
         return Ok(None);
     }
-    Ok(Some(ScheduledTaskInfo {
-        target: PathBuf::from(target),
-        arguments: lines.get(1).copied().unwrap_or_default().to_owned(),
-        working_dir: PathBuf::from(lines.get(2).copied().unwrap_or_default()),
-        run_level: lines.get(3).copied().unwrap_or_default().to_owned(),
-        state: lines.get(4).copied().unwrap_or_default().to_owned(),
-    }))
+    Ok(Some(
+        serde_json::from_str(&output).context("无法解析开机启动计划任务的内容")?,
+    ))
 }
 
 fn write_scheduled_task(
@@ -358,7 +528,8 @@ fn write_scheduled_task(
          $action=New-ScheduledTaskAction -Execute {} -Argument {} -WorkingDirectory {}; \
          $trigger=New-ScheduledTaskTrigger -AtLogOn -User $identity; \
          $principal=New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Highest; \
-         Register-ScheduledTask -TaskPath {} -TaskName {} -Action $action -Trigger $trigger -Principal $principal -Description 'AutoKey-Rust per-user startup' -Force | Out-Null",
+         $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; \
+         Register-ScheduledTask -TaskPath {} -TaskName {} -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'AutoKey-Rust per-user startup' -ErrorAction Stop | Out-Null",
         ps_quote(target_path),
         ps_quote(arguments),
         ps_quote(working_dir),
@@ -368,18 +539,40 @@ fn write_scheduled_task(
     run_powershell(&script).map(|_| ())
 }
 
-fn remove_scheduled_task(task_name: &str) -> Result<()> {
-    if read_scheduled_task(task_name)?.is_none() {
-        return Ok(());
-    }
+fn repair_scheduled_task_settings(manager: &StartupManager) -> Result<()> {
     let script = format!(
-        "Unregister-ScheduledTask -TaskPath {} -TaskName {} -Confirm:$false -ErrorAction Stop",
+        "$t=Get-ScheduledTask -TaskPath {} -TaskName {} -ErrorAction Stop; \
+         $a=@($t.Actions); \
+         if($a.Count -ne 1 -or $a[0].Execute -ne {} -or $a[0].Arguments -ne {} -or $a[0].WorkingDirectory -ne {} -or $t.Principal.RunLevel -ne 'Highest'){{throw 'Startup task identity changed; refusing to modify'}}; \
+         $s=$t.Settings; $s.ExecutionTimeLimit='PT0S'; $s.DisallowStartIfOnBatteries=$false; $s.StopIfGoingOnBatteries=$false; \
+         Set-ScheduledTask -TaskPath {} -TaskName {} -Settings $s -ErrorAction Stop | Out-Null",
+        ps_quote(TASK_PATH), ps_quote(&manager.task_name), ps_quote(&manager.target_path),
+        ps_quote(&manager.arguments), ps_quote(&manager.working_dir),
+        ps_quote(TASK_PATH), ps_quote(&manager.task_name),
+    );
+    run_powershell(&script).map(|_| ())
+}
+
+fn change_matching_task(manager: &StartupManager, enable: bool) -> Result<()> {
+    let command = if enable {
+        "Enable-ScheduledTask -InputObject $t | Out-Null"
+    } else {
+        "Unregister-ScheduledTask -InputObject $t -Confirm:$false"
+    };
+    let script = format!(
+        "$t=Get-ScheduledTask -TaskPath {} -TaskName {} -ErrorAction Stop; \
+         $a=@($t.Actions); \
+         if($a.Count -ne 1 -or $a[0].Execute -ne {} -or $a[0].Arguments -ne {} -or $a[0].WorkingDirectory -ne {} -or $t.Principal.RunLevel -ne 'Highest'){{throw 'Startup task identity changed; refusing to modify'}}; \
+         {command}",
         ps_quote(TASK_PATH),
-        ps_quote(task_name)
+        ps_quote(&manager.task_name),
+        ps_quote(&manager.target_path),
+        ps_quote(&manager.arguments),
+        ps_quote(&manager.working_dir),
     );
     run_powershell(&script)
         .map(|_| ())
-        .context("无法删除管理员开机启动计划任务，请以管理员身份运行后重试")
+        .context("无法修改管理员开机启动计划任务，请以管理员身份运行后重试")
 }
 
 fn current_process_is_elevated() -> bool {
@@ -395,14 +588,19 @@ fn desired_backend(elevated: bool) -> AutostartBackend {
 }
 
 fn run_powershell(script: &str) -> Result<String> {
+    let script = format!(
+        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); \
+         $ErrorActionPreference='Stop'; {script}"
+    );
     let mut command = Command::new("powershell.exe");
     command
         .args([
             "-NoProfile",
+            "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            script,
+            &script,
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -410,24 +608,52 @@ fn run_powershell(script: &str) -> Result<String> {
     let mut child = command
         .spawn()
         .context("无法启动 PowerShell 创建快捷方式")?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < POWERSHELL_TIMEOUT => {
-                thread::sleep(Duration::from_millis(20));
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("无法读取 PowerShell 标准输出")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .context("无法读取 PowerShell 错误输出")?;
+    let (status, stdout, stderr) = thread::scope(|scope| -> Result<_> {
+        // Drain both pipes while waiting. A longer error can fill a redirected
+        // pipe before the child exits, turning a real error into a false timeout.
+        let read_stdout = scope.spawn(|| {
+            let mut output = Vec::new();
+            stdout.read_to_end(&mut output).map(|_| output)
+        });
+        let read_stderr = scope.spawn(|| {
+            let mut output = Vec::new();
+            stderr.read_to_end(&mut output).map(|_| output)
+        });
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if started.elapsed() < POWERSHELL_TIMEOUT => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => break Err(anyhow::anyhow!("PowerShell 快捷方式操作超时")),
+                Err(error) => break Err(error.into()),
             }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("PowerShell 快捷方式操作超时");
-            }
-            Err(error) => return Err(error.into()),
+        };
+        if status.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-    }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Ok((
+            status?,
+            read_stdout
+                .join()
+                .map_err(|_| anyhow::anyhow!("读取 PowerShell 标准输出失败"))??,
+            read_stderr
+                .join()
+                .map_err(|_| anyhow::anyhow!("读取 PowerShell 错误输出失败"))??,
+        ))
+    })?;
+    if !status.success() {
+        let error = String::from_utf8_lossy(&stderr).trim().to_owned();
         bail!(
             "PowerShell 快捷方式操作失败: {}",
             if error.is_empty() {
@@ -437,7 +663,7 @@ fn run_powershell(script: &str) -> Result<String> {
             }
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    String::from_utf8(stdout).context("PowerShell 返回的内容不是有效的 UTF-8")
 }
 
 #[cfg(windows)]
@@ -452,7 +678,9 @@ fn apply_no_window_flag(_command: &mut Command) {}
 fn cleanup_previous_registry_autostart() -> Result<()> {
     let current_user = RegKey::predef(HKEY_CURRENT_USER);
     let mut removed_legacy_csharp = false;
-    if let Ok(run_key) = current_user.open_subkey_with_flags(RUN_KEY_PATH, KEY_WRITE) {
+    if let Ok(run_key) =
+        current_user.open_subkey_with_flags(RUN_KEY_PATH, KEY_WRITE | KEY_QUERY_VALUE)
+    {
         delete_value_if_present(&run_key, CURRENT_RUN_VALUE)?;
         delete_value_if_present(&run_key, LEGACY_RUST_RUN_VALUE)?;
         if let Ok(command) = run_key.get_value::<String, _>(LEGACY_CSHARP_RUN_VALUE) {
@@ -578,6 +806,7 @@ mod tests {
             arguments: STARTUP_ARGUMENT.to_owned(),
             working_dir: PathBuf::from(r"C:\Apps"),
             task_name: "AutoKey-Rust Startup - test".to_owned(),
+            isolated: true,
         };
         let matching = ShortcutInfo {
             target: manager.target_path.clone(),
@@ -620,6 +849,7 @@ mod tests {
             arguments: STARTUP_ARGUMENT.to_owned(),
             working_dir: PathBuf::from(r"C:\Apps"),
             task_name: "AutoKey-Rust Startup - test".to_owned(),
+            isolated: true,
         };
         let task = ScheduledTaskInfo {
             target: manager.target_path.clone(),
@@ -627,6 +857,9 @@ mod tests {
             working_dir: manager.working_dir.clone(),
             run_level: "Highest".to_owned(),
             state: "Ready".to_owned(),
+            execution_time_limit: "PT0S".to_owned(),
+            disallow_start_on_batteries: false,
+            stop_on_batteries: false,
         };
         let status = manager.status_from_info(None, false, Some(task));
         assert!(status.enabled);
@@ -636,6 +869,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn default_task_limits_require_resident_settings_migration() {
+        let mut task = ScheduledTaskInfo {
+            target: PathBuf::new(),
+            arguments: String::new(),
+            working_dir: PathBuf::new(),
+            run_level: "Highest".to_owned(),
+            state: "Ready".to_owned(),
+            execution_time_limit: "PT72H".to_owned(),
+            disallow_start_on_batteries: true,
+            stop_on_batteries: true,
+        };
+        assert!(!task.has_resident_settings());
+        task.execution_time_limit = "PT0S".to_owned();
+        assert!(!task.has_resident_settings());
+        task.disallow_start_on_batteries = false;
+        task.stop_on_batteries = false;
+        assert!(task.has_resident_settings());
+    }
+
+    #[test]
+    fn powershell_reads_both_pipes_and_keeps_unicode() {
+        let stdout =
+            run_powershell("[Console]::Error.Write(('e' * 65536)); Write-Output '中文 é'").unwrap();
+        assert_eq!(stdout.trim(), "中文 é");
+    }
+
     #[cfg(windows)]
     #[test]
     fn writes_reads_and_removes_isolated_shortcut() {
@@ -643,37 +903,48 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("autokey-rust-startup-{stamp}"));
+        let root = std::env::temp_dir().join(format!("autokey-rust-开机 é-{stamp}"));
+        let working_dir = root.join("程序 '测试");
+        fs::create_dir_all(&working_dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let target_path = working_dir.join("按键.exe");
+        fs::write(&target_path, b"an inert shortcut target; never launched").unwrap();
         let manager = StartupManager {
             link_path: root.join("Startup").join(STARTUP_LINK_NAME),
-            target_path: std::env::current_exe().unwrap(),
+            target_path,
             arguments: STARTUP_ARGUMENT.to_owned(),
-            working_dir: std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .to_path_buf(),
+            working_dir: working_dir.clone(),
             task_name: "AutoKey-Rust Startup - isolated-test".to_owned(),
+            isolated: true,
         };
-        fs::create_dir_all(manager.link_path.parent().unwrap()).unwrap();
+        assert!(manager.set_enabled(true).unwrap().enabled);
+        assert!(manager.status().unwrap().enabled);
+
+        let conflicting_target = working_dir.join("其他程序.exe");
+        fs::write(&conflicting_target, b"another inert shortcut target").unwrap();
+        assert!(!manager.set_enabled(false).unwrap().enabled);
+        assert!(!manager.link_path.exists());
         write_shortcut(
             &manager.link_path,
-            &manager.target_path,
+            &conflicting_target,
             &manager.arguments,
             &manager.working_dir,
         )
         .unwrap();
-        assert!(
-            manager
-                .status_from_info(read_shortcut_info(&manager.link_path).unwrap(), false, None)
-                .enabled
-        );
-        fs::remove_file(&manager.link_path).unwrap();
-        assert!(
-            !manager
-                .status_from_info(read_shortcut_info(&manager.link_path).unwrap(), false, None)
-                .enabled
-        );
-        let _ = fs::remove_dir_all(root);
+        assert!(manager.set_enabled(true).is_err());
+        assert!(!manager.set_enabled(false).unwrap().enabled);
+        assert!(same_path(
+            &read_shortcut_info(&manager.link_path)
+                .unwrap()
+                .unwrap()
+                .target,
+            &conflicting_target
+        ));
     }
 }

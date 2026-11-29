@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+#[cfg(test)]
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -6,6 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 use windows::core::PCWSTR;
 
@@ -13,10 +15,12 @@ use windows::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 
-pub const KEY_SLOT_COUNT: usize = 12;
+pub const KEY_SLOT_COUNT: usize = 20;
 pub const MIN_DELAY_MS: u32 = 20;
 pub const MAX_DELAY_MS: u32 = 3_600_000;
 pub const DEFAULT_CONFIG_NAME: &str = "默认";
+pub const MIN_WINDOW_WIDTH: f32 = 880.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 470.0;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -80,15 +84,36 @@ impl Default for Config {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
     #[serde(alias = "SelectedConfig")]
     pub selected_config: String,
+    #[serde(deserialize_with = "deserialize_window_position")]
     pub window_x: f32,
+    #[serde(deserialize_with = "deserialize_window_position")]
     pub window_y: f32,
     pub window_width: f32,
     pub window_height: f32,
+}
+
+fn deserialize_window_position<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<f32, D::Error> {
+    // Unset coordinates serialize as JSON null; loading them must not discard
+    // the selected profile and all other preferences on the next startup.
+    Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or(f32::NAN))
+}
+
+impl PartialEq for AppPreferences {
+    fn eq(&self, other: &Self) -> bool {
+        let same_position = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
+        self.selected_config == other.selected_config
+            && same_position(self.window_x, other.window_x)
+            && same_position(self.window_y, other.window_y)
+            && self.window_width == other.window_width
+            && self.window_height == other.window_height
+    }
 }
 
 impl Default for AppPreferences {
@@ -118,8 +143,8 @@ impl AppPreferences {
         if !self.window_height.is_finite() {
             self.window_height = 700.0;
         }
-        self.window_width = self.window_width.clamp(820.0, 7680.0);
-        self.window_height = self.window_height.clamp(560.0, 4320.0);
+        self.window_width = self.window_width.clamp(MIN_WINDOW_WIDTH, 7680.0);
+        self.window_height = self.window_height.clamp(MIN_WINDOW_HEIGHT, 4320.0);
     }
 }
 
@@ -192,9 +217,13 @@ impl Config {
 
 pub fn initialize_store() -> Result<()> {
     fs::create_dir_all(config_directory())?;
-    migrate_previous_rust_store()?;
-    migrate_old_csharp_configs()?;
-    migrate_old_app_state()?;
+    let migration_marker = app_directory().join("legacy-migration-v1.json");
+    if !migration_marker.try_exists()? {
+        migrate_previous_rust_store()?;
+        migrate_old_csharp_configs()?;
+        migrate_old_app_state()?;
+        write_json_atomic(&migration_marker, &true)?;
+    }
 
     let default_path = named_config_path(DEFAULT_CONFIG_NAME);
     if !default_path.exists() {
@@ -210,7 +239,16 @@ pub fn initialize_store() -> Result<()> {
 }
 
 pub fn load_preferences() -> AppPreferences {
-    let mut preferences: AppPreferences = read_json(&preferences_path()).unwrap_or_default();
+    let path = preferences_path();
+    let mut preferences: AppPreferences = match read_json(&path) {
+        Ok(preferences) => preferences,
+        Err(error) => {
+            if path.exists() {
+                crate::logging::log_error("load_preferences", &error);
+            }
+            AppPreferences::default()
+        }
+    };
     preferences.sanitize();
     preferences
 }
@@ -218,7 +256,16 @@ pub fn load_preferences() -> AppPreferences {
 pub fn save_preferences(preferences: &AppPreferences) -> Result<()> {
     let mut preferences = preferences.clone();
     preferences.sanitize();
-    write_json_atomic(&preferences_path(), &preferences)
+    let path = preferences_path();
+    if path.try_exists()? && read_json::<AppPreferences>(&path).is_err() {
+        let backup = path.with_extension(format!("invalid-{}.bak", fastrand::u64(..)));
+        fs::copy(&path, &backup).context("无法备份损坏的窗口偏好")?;
+        crate::logging::log_event(
+            "preferences_recovery",
+            &format!("saved {}", backup.display()),
+        );
+    }
+    write_json_atomic(&path, &preferences)
 }
 
 pub fn list_config_names() -> Result<Vec<String>> {
@@ -249,19 +296,36 @@ pub fn load_named_config(name: &str) -> Result<Config> {
     read_config_file(&path)
 }
 
+#[cfg(test)]
 pub fn save_named_config(name: &str, config: &Arc<RwLock<Config>>) -> Result<String> {
-    let name = sanitize_config_name(name);
     let snapshot = {
         let mut config = config.write();
         config.sanitize();
         config.clone()
     };
+    save_config_snapshot(name, &snapshot, true)
+}
+
+pub fn save_config_snapshot(name: &str, config: &Config, explicit_save: bool) -> Result<String> {
+    let name = existing_config_name(name).unwrap_or_else(|_| sanitize_config_name(name));
+    let path = named_config_path(&name);
+    if path.try_exists()? && read_config_file(&path).is_err() {
+        // Preserve damaged profiles on startup and during background saving.
+        if !explicit_save {
+            bail!("原配置无法读取，请另存为其他名称以保留原文件");
+        }
+        let backup = path.with_extension(format!("invalid-{}.bak", fastrand::u64(..)));
+        fs::copy(&path, &backup).context("无法备份损坏的按键配置")?;
+        crate::logging::log_event("profile_recovery", &format!("saved {}", backup.display()));
+    }
+    let mut snapshot = config.clone();
+    snapshot.sanitize();
     write_json_atomic(&named_config_path(&name), &snapshot)?;
     Ok(name)
 }
 
 pub fn delete_named_config(name: &str) -> Result<()> {
-    let name = sanitize_config_name(name);
+    let name = existing_config_name(name)?;
     if name == DEFAULT_CONFIG_NAME {
         bail!("默认配置不能删除");
     }
@@ -273,9 +337,16 @@ pub fn delete_named_config(name: &str) -> Result<()> {
     fs::remove_file(&path).with_context(|| format!("无法删除 {}", path.display()))
 }
 
-pub fn load_into(name: &str, config: &Arc<RwLock<Config>>) -> Result<()> {
-    *config.write() = load_named_config(name)?;
-    Ok(())
+pub fn existing_config_name(name: &str) -> Result<String> {
+    let name = sanitize_config_name(name);
+    let path = named_config_path(&name);
+    // Read the final Windows path to preserve the stored spelling of a profile.
+    let file =
+        fs::canonicalize(&path).with_context(|| format!("配置 [{name}] 不存在或无法访问"))?;
+    file.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_owned)
+        .context("配置文件名称无效")
 }
 
 pub fn sanitize_config_name(name: &str) -> String {
@@ -403,11 +474,20 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 
     let content = serde_json::to_vec_pretty(value)?;
     let temp_path = path.with_extension(format!("{}.tmp", fastrand::u64(..)));
-    let mut file = fs::File::create(&temp_path)
-        .with_context(|| format!("无法创建临时文件 {}", temp_path.display()))?;
-    file.write_all(&content)?;
-    file.sync_all()?;
-    drop(file);
+    let written = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .with_context(|| format!("无法创建临时文件 {}", temp_path.display()))?;
+        if let Err(error) = file.write_all(&content).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+        Ok(())
+    })();
+    written?;
 
     let temp_wide: Vec<u16> = temp_path.as_os_str().encode_wide().chain(Some(0)).collect();
     let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -541,6 +621,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unset_window_position_does_not_trigger_perpetual_autosaves() {
+        let preferences = AppPreferences::default();
+        assert_eq!(preferences, preferences.clone());
+        let mut moved = preferences.clone();
+        moved.window_x = 100.0;
+        assert_ne!(preferences, moved);
+    }
+
+    #[test]
+    fn hidden_startup_preferences_round_trip_with_unset_position() {
+        let preferences = AppPreferences {
+            selected_config: "second".to_owned(),
+            ..AppPreferences::default()
+        };
+        let json = serde_json::to_string(&preferences).unwrap();
+        let restored: AppPreferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, preferences);
+        assert_eq!(restored.selected_config, "second");
+    }
+
+    #[test]
     fn sanitizes_invalid_values_without_disabling_rows() {
         let mut config = Config {
             keys: vec![KeyConfig {
@@ -565,6 +666,43 @@ mod tests {
         assert_eq!(config.timing_variation_level, 2);
         assert_eq!(config.max_loops, 1_000_000);
         assert!(config.validation_error().is_some());
+    }
+
+    #[test]
+    fn old_twelve_slot_profiles_expand_and_the_new_slots_round_trip() {
+        let mut original = Config {
+            keys: vec![KeyConfig::default(); 12],
+            ..Config::default()
+        };
+        original.keys[11] = KeyConfig {
+            enabled: true,
+            vk_code: 0x7B,
+            key_name: "F12".to_owned(),
+            base_delay: 2350,
+            random_range: 123,
+        };
+        let mut expanded: Config =
+            serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
+        expanded.sanitize();
+
+        assert_eq!(expanded.keys.len(), 20);
+        assert_eq!(&expanded.keys[..12], original.keys.as_slice());
+        assert!(expanded.keys[12..]
+            .iter()
+            .all(|slot| *slot == KeyConfig::default()));
+
+        expanded.keys[19] = KeyConfig {
+            enabled: true,
+            vk_code: 0x87,
+            key_name: "F24".to_owned(),
+            base_delay: 3500,
+            random_range: 55,
+        };
+        let mut restored: Config =
+            serde_json::from_str(&serde_json::to_string(&expanded).unwrap()).unwrap();
+        restored.sanitize();
+        assert_eq!(restored.keys, expanded.keys);
+        assert!(restored.validation_error().is_none());
     }
 
     #[test]
@@ -594,6 +732,6 @@ mod tests {
         preferences.sanitize();
         assert_eq!(preferences.selected_config, "demo_");
         assert_eq!(preferences.window_width, 1040.0);
-        assert_eq!(preferences.window_height, 560.0);
+        assert_eq!(preferences.window_height, MIN_WINDOW_HEIGHT);
     }
 }

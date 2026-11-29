@@ -1,74 +1,62 @@
-use crate::config::{Config, KeyConfig, KEY_SLOT_COUNT, MAX_DELAY_MS};
+use crate::config::{AppPreferences, Config, KeyConfig, KEY_SLOT_COUNT, MAX_DELAY_MS};
 use crate::{humanizer, input, window, AppCommand};
 use anyhow::{Context, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-// ── High-precision timer using QueryPerformanceCounter ──────────────
-// Uses QPC for sub-millisecond timing accuracy instead of relying on
-// the default ~15.6ms Windows timer resolution. Combined with
-// timeBeginPeriod(1) for better sleep precision and a hybrid
-// sleep+busy-wait strategy for the final ~0.5ms.
+const BINDING_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
-use once_cell::sync::Lazy;
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-
-struct HiResTimer {
-    freq: i64,
-}
-
-static HI_RES_TIMER: Lazy<HiResTimer> = Lazy::new(|| {
-    let freq = unsafe {
-        let mut f = 1i64;
-        let _ = QueryPerformanceFrequency(&mut f);
-        f.max(1)
-    };
-    HiResTimer { freq }
-});
-
-static TIMER_RESOLUTION_SET: Lazy<bool> = Lazy::new(|| {
-    // Set Windows timer resolution to 1ms for better sleep precision
-    // This affects the entire process but is necessary for accurate timing
-    unsafe { timeBeginPeriod(1) == 0 }
-});
-
-// Link to winmm for timeBeginPeriod/timeEndPeriod
 #[link(name = "winmm")]
 extern "system" {
-    fn timeBeginPeriod(uPeriod: u32) -> u32;
-    fn timeEndPeriod(uPeriod: u32) -> u32;
+    fn timeBeginPeriod(period_ms: u32) -> u32;
+    fn timeEndPeriod(period_ms: u32) -> u32;
 }
 
-impl HiResTimer {
-    fn now_ns(&self) -> u64 {
-        unsafe {
-            let mut ticks = 0i64;
-            let _ = QueryPerformanceCounter(&mut ticks);
-            (ticks as u128 * 1_000_000_000 / self.freq as u128) as u64
+struct ActiveTimerResolution(bool);
+
+impl ActiveTimerResolution {
+    fn acquire() -> Self {
+        // Request finer wakeups only while an actual schedule is active.
+        Self(unsafe { timeBeginPeriod(1) == 0 })
+    }
+}
+
+impl Drop for ActiveTimerResolution {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { timeEndPeriod(1) };
         }
     }
 }
 
 pub struct AutomationEngine {
     worker: Option<JoinHandle<()>>,
+    shutdown: std::sync::mpsc::Sender<AppCommand>,
+    active_profile: Arc<RwLock<Option<String>>>,
 }
 
 impl AutomationEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         commands: Receiver<AppCommand>,
+        shutdown: std::sync::mpsc::Sender<AppCommand>,
         config: Arc<RwLock<Config>>,
         is_running: Arc<AtomicBool>,
         key_running: Arc<RwLock<Vec<bool>>>,
         bound_window: Arc<window::WindowBinding>,
         status: Arc<RwLock<String>>,
+        preferences: Arc<RwLock<AppPreferences>>,
+        profile_edit_gate: Arc<Mutex<()>>,
     ) -> Result<Self> {
         let panic_running = is_running.clone();
         let panic_key_running = key_running.clone();
         let panic_status = status.clone();
+        let active_profile = Arc::new(RwLock::new(None));
+        let worker_active_profile = active_profile.clone();
         let worker = thread::Builder::new()
             .name(crate::stealth::random_thread_name())
             .spawn(move || {
@@ -80,10 +68,14 @@ impl AutomationEngine {
                         key_running,
                         bound_window,
                         status,
+                        preferences,
+                        profile_edit_gate,
+                        &worker_active_profile,
                     );
                 }));
                 if result.is_err() {
                     panic_running.store(false, Ordering::Release);
+                    *worker_active_profile.write() = None;
                     panic_key_running.write().fill(false);
                     *panic_status.write() = "调度线程异常退出".to_owned();
                 }
@@ -92,11 +84,20 @@ impl AutomationEngine {
 
         Ok(Self {
             worker: Some(worker),
+            shutdown,
+            active_profile,
         })
     }
 
+    pub fn active_profile(&self) -> Arc<RwLock<Option<String>>> {
+        self.active_profile.clone()
+    }
+
     pub fn join(&mut self) {
+        // Also stop on stack unwinding: joining an idle receiver with live
+        // hook/UI senders would otherwise wait forever after a GUI panic.
         if let Some(worker) = self.worker.take() {
+            let _ = self.shutdown.send(AppCommand::Exit);
             let _ = worker.join();
         }
     }
@@ -105,15 +106,6 @@ impl AutomationEngine {
 impl Drop for AutomationEngine {
     fn drop(&mut self) {
         self.join();
-        if once_cell::sync::Lazy::get(&TIMER_RESOLUTION_SET)
-            .copied()
-            .unwrap_or(false)
-        {
-            // Restore timer resolution on exit.
-            unsafe {
-                let _ = timeEndPeriod(1);
-            }
-        }
     }
 }
 
@@ -123,7 +115,6 @@ struct RunKey {
     config: KeyConfig,
 }
 
-#[derive(Clone)]
 struct RunBinding {
     binding: Arc<window::WindowBinding>,
     snapshot: window::BindingSnapshot,
@@ -136,6 +127,7 @@ enum Control {
     Exit,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_engine(
     commands: Receiver<AppCommand>,
     config: Arc<RwLock<Config>>,
@@ -143,10 +135,10 @@ fn run_engine(
     key_running: Arc<RwLock<Vec<bool>>>,
     bound_window: Arc<window::WindowBinding>,
     status: Arc<RwLock<String>>,
+    preferences: Arc<RwLock<AppPreferences>>,
+    profile_edit_gate: Arc<Mutex<()>>,
+    active_profile: &RwLock<Option<String>>,
 ) {
-    // Ensure high-resolution timer is initialized
-    let _ = *TIMER_RESOLUTION_SET;
-
     while let Ok(command) = commands.recv() {
         let should_start = match command {
             AppCommand::Start => true,
@@ -159,7 +151,13 @@ fn run_engine(
             continue;
         }
 
-        let snapshot = config.read().clone();
+        let (snapshot, profile_name) = {
+            let _gate = profile_edit_gate.lock();
+            (
+                config.read().clone(),
+                preferences.read().selected_config.clone(),
+            )
+        };
         if let Some(error) = snapshot.validation_error() {
             set_stopped(&is_running, &key_running, &status, &error);
             continue;
@@ -209,38 +207,52 @@ fn run_engine(
 
         humanizer::set_timing_variation_level(snapshot.timing_variation_level);
         humanizer::reset();
+        *active_profile.write() = Some(profile_name);
         is_running.store(true, Ordering::Release);
         *status.write() = format!("运行中，共 {} 个按键", keys.len());
 
-        let control = if snapshot.independent_loop {
-            run_independent(
-                &commands,
-                &snapshot,
-                keys,
-                is_running.clone(),
-                key_running.clone(),
-                run_binding,
-                status.clone(),
-            )
-        } else {
-            run_sequential(
+        let outcome = {
+            let _resolution = ActiveTimerResolution::acquire();
+            run_schedule(
                 &commands,
                 &snapshot,
                 &keys,
-                &is_running,
                 &key_running,
                 &run_binding,
-                &status,
+                || Duration::from_millis(humanizer::next_press_duration() as u64),
             )
         };
 
         key_running.write().fill(false);
         is_running.store(false, Ordering::Release);
-        match control {
+        *active_profile.write() = None;
+        if let Some(failure) = outcome.failure {
+            // A queue/permissions error does not make a live window invalid.
+            // Clear only an invalid binding and never touch a replacement.
+            let still_current = run_binding.still_current();
+            let invalid_selection_cleared =
+                !still_current && run_binding.binding.clear_if_current(&run_binding.snapshot);
+            let message = match failure {
+                RunFailure::BindingInvalid if invalid_selection_cleared => {
+                    "绑定窗口身份已变化或窗口已失效，请重新选择窗口".to_owned()
+                }
+                RunFailure::BindingInvalid => "绑定目标已更改，本次运行已停止".to_owned(),
+                RunFailure::Key { index, error } => {
+                    format!("按键 [{}] 发送失败: {error}", keys[index].config.key_name)
+                }
+            };
+            crate::logging::log_error("schedule", &message);
+            let mut status = status.write();
+            if still_current || invalid_selection_cleared || status.starts_with("运行中") {
+                *status = message;
+            }
+        }
+        match outcome.control {
             Control::Continue => *status.write() = "已完成".to_owned(),
             Control::Stop => {
-                if status.read().starts_with("运行中") {
-                    *status.write() = "已停止".to_owned();
+                let mut status = status.write();
+                if status.starts_with("运行中") {
+                    *status = "已停止".to_owned();
                 }
             }
             Control::Exit => return,
@@ -248,136 +260,288 @@ fn run_engine(
     }
 }
 
-fn run_independent(
+#[derive(Debug)]
+struct RunOutcome {
+    control: Control,
+    failure: Option<RunFailure>,
+}
+
+#[derive(Debug)]
+enum RunFailure {
+    BindingInvalid,
+    Key { index: usize, error: anyhow::Error },
+}
+
+trait PressTarget {
+    fn still_current(&self) -> bool;
+    fn down(&self, vk: u16) -> Result<()>;
+    fn up(&self, vk: u16) -> Result<()>;
+}
+
+impl PressTarget for RunBinding {
+    fn still_current(&self) -> bool {
+        self.binding.is_current(&self.snapshot)
+    }
+
+    fn down(&self, vk: u16) -> Result<()> {
+        self.binding
+            .with_current_target(&self.snapshot, |target| input::key_down(target, vk))
+    }
+
+    fn up(&self, vk: u16) -> Result<()> {
+        // Release on the exact old target even if the selection changed. The input
+        // layer still validates its identity, so it will not hit a reused HWND.
+        input::key_up(self.snapshot.target(), vk)
+    }
+}
+
+struct HeldKeys<'a, T: PressTarget> {
+    target: &'a T,
+    slots: [Option<usize>; 255],
+}
+
+impl<'a, T: PressTarget> HeldKeys<'a, T> {
+    fn new(target: &'a T) -> Self {
+        Self {
+            target,
+            slots: [None; 255],
+        }
+    }
+
+    fn down(&mut self, index: usize, vk: u16) -> Result<()> {
+        self.target.down(vk)?;
+        self.slots[usize::from(vk)] = Some(index);
+        Ok(())
+    }
+
+    fn up(&mut self, vk: u16) -> Result<()> {
+        self.target.up(vk)?;
+        self.slots[usize::from(vk)] = None;
+        Ok(())
+    }
+
+    fn release_remaining(&mut self) -> Option<RunFailure> {
+        // Try every held key, including an up that failed on the regular path.
+        // A failed release must not turn an already-consumed Exit into Stop.
+        let mut failure = None;
+        for (vk, held) in self.slots.iter_mut().enumerate() {
+            if let Some(index) = held.take() {
+                if let Err(error) = self.target.up(vk as u16) {
+                    failure.get_or_insert(RunFailure::Key { index, error });
+                }
+            }
+        }
+        failure
+    }
+}
+
+impl<T: PressTarget> Drop for HeldKeys<'_, T> {
+    fn drop(&mut self) {
+        // Also give the target a release if this worker is unwinding.
+        let _ = self.release_remaining();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Ready(Instant),
+    Held {
+        release_due: Instant,
+        scheduled_start: Instant,
+    },
+    Cooldown(Instant),
+    Done,
+}
+
+impl Phase {
+    fn next_event(self, vk_is_held: bool) -> Option<(Instant, u8)> {
+        match self {
+            Self::Held { release_due, .. } => Some((release_due, 0)),
+            Self::Cooldown(due) => Some((due, 1)),
+            Self::Ready(due) if !vk_is_held => Some((due, 2)),
+            _ => None,
+        }
+    }
+}
+
+struct Slot {
+    phase: Phase,
+    completed: u32,
+}
+
+fn run_schedule(
     commands: &Receiver<AppCommand>,
     config: &Config,
-    keys: Vec<RunKey>,
-    is_running: Arc<AtomicBool>,
-    key_running: Arc<RwLock<Vec<bool>>>,
-    run_binding: RunBinding,
-    status: Arc<RwLock<String>>,
-) -> Control {
-    let stop_workers = Arc::new(AtomicBool::new(false));
-    let (done_tx, done_rx) = channel();
-    let mut workers = Vec::with_capacity(keys.len());
-
-    for key in keys {
-        set_key_running(&key_running, key.index, true);
-        let worker_config = config.clone();
-        let worker_running = is_running.clone();
-        let worker_stop = stop_workers.clone();
-        let worker_key_running = key_running.clone();
-        let worker_run_binding = run_binding.clone();
-        let worker_status = status.clone();
-        let worker_done = done_tx.clone();
-        let key_index = key.index;
-
-        match thread::Builder::new()
-            .name(crate::stealth::random_thread_name())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_independent_key(
-                        &worker_config,
-                        &key,
-                        &worker_running,
-                        &worker_stop,
-                        &worker_run_binding,
-                        &worker_status,
-                    )
-                }));
-                let control = result.unwrap_or_else(|_| {
-                    worker_running.store(false, Ordering::Release);
-                    worker_stop.store(true, Ordering::Release);
-                    *worker_status.write() = "key worker thread panicked".to_owned();
-                    Control::Stop
-                });
-                set_key_running(&worker_key_running, key_index, false);
-                let _ = worker_done.send(control);
-            }) {
-            Ok(worker) => workers.push(worker),
-            Err(error) => {
-                stop_independent_workers(&stop_workers, &is_running, workers);
-                *status.write() = format!("failed to start key worker thread: {error}");
-                return Control::Stop;
-            }
-        }
+    keys: &[RunKey],
+    key_running: &RwLock<Vec<bool>>,
+    target: &impl PressTarget,
+    press_duration: impl Fn() -> Duration,
+) -> RunOutcome {
+    let mut held = HeldKeys::new(target);
+    let result = run_scheduled_events(
+        commands,
+        config,
+        keys,
+        key_running,
+        &mut held,
+        press_duration,
+    );
+    let mut outcome = match result {
+        Ok(control) => RunOutcome {
+            control,
+            failure: None,
+        },
+        Err(failure) => RunOutcome {
+            control: Control::Stop,
+            failure: Some(failure),
+        },
+    };
+    let cleanup_failure = held.release_remaining();
+    if outcome.failure.is_none() {
+        outcome.failure = cleanup_failure;
     }
-    drop(done_tx);
-
-    let mut remaining = workers.len();
-    while remaining > 0 {
-        while let Ok(control) = done_rx.try_recv() {
-            remaining -= 1;
-            if control != Control::Continue {
-                stop_independent_workers(&stop_workers, &is_running, workers);
-                return control;
-            }
-        }
-
-        match commands.recv_timeout(Duration::from_millis(20)) {
-            Ok(AppCommand::Start) | Err(RecvTimeoutError::Timeout) => {}
-            Ok(AppCommand::Exit) | Err(RecvTimeoutError::Disconnected) => {
-                stop_independent_workers(&stop_workers, &is_running, workers);
-                return Control::Exit;
-            }
-            Ok(AppCommand::Stop) | Ok(AppCommand::ToggleRunning) => {
-                stop_independent_workers(&stop_workers, &is_running, workers);
-                return Control::Stop;
-            }
-        }
-    }
-
-    for worker in workers {
-        let _ = worker.join();
-    }
-    Control::Continue
+    outcome
 }
 
-fn run_independent_key(
+fn run_scheduled_events<T: PressTarget>(
+    commands: &Receiver<AppCommand>,
     config: &Config,
-    key: &RunKey,
-    is_running: &AtomicBool,
-    stop: &AtomicBool,
-    run_binding: &RunBinding,
-    status: &RwLock<String>,
-) -> Control {
-    let mut completed = 0u32;
-    let mut next_due = Instant::now();
+    keys: &[RunKey],
+    key_running: &RwLock<Vec<bool>>,
+    held: &mut HeldKeys<'_, T>,
+    press_duration: impl Fn() -> Duration,
+) -> std::result::Result<Control, RunFailure> {
+    let independent = config.independent_loop;
+    let now = Instant::now();
+    let mut slots: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let active = independent || index == 0;
+            set_key_running(key_running, key.index, active);
+            Slot {
+                phase: if active {
+                    Phase::Ready(now)
+                } else {
+                    Phase::Done
+                },
+                completed: 0,
+            }
+        })
+        .collect();
+    let mut next_binding_check = now + BINDING_CHECK_INTERVAL;
+    let mut completed_cycles = 0u32;
 
     loop {
-        match wait_until_running(next_due, is_running, stop) {
+        // Prioritize a pending stop even if multiple key events are already due.
+        match queued_control(commands) {
             Control::Continue => {}
-            control => return control,
+            control => return Ok(control),
         }
 
-        match perform_press_running(key, is_running, stop, run_binding) {
-            Ok(Control::Continue) => {
-                completed = completed.saturating_add(1);
-                if reached_limit(config.max_loops, completed) {
-                    return Control::Continue;
-                }
-                next_due = next_scheduled_due(next_due, calculate_delay(config, key));
+        let now = Instant::now();
+        if now >= next_binding_check {
+            if !held.target.still_current() {
+                return Err(RunFailure::BindingInvalid);
             }
-            Ok(control) => return control,
-            Err(error) => {
-                handle_send_error(key, error, run_binding, status);
-                is_running.store(false, Ordering::Release);
-                stop.store(true, Ordering::Release);
-                return Control::Stop;
+            next_binding_check = now + BINDING_CHECK_INTERVAL;
+        }
+
+        // At most 20 slots. A ready slot sharing a held VK becomes eligible as
+        // soon as that VK is released, so up/down pairs cannot overlap.
+        let next = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                let vk = usize::from(keys[index].config.vk_code);
+                slot.phase
+                    .next_event(held.slots[vk].is_some())
+                    .map(|(deadline, priority)| (deadline, priority, index))
+            })
+            .min_by_key(|&(deadline, priority, index)| {
+                // Catch up on already-due releases before starting additional
+                // presses, without releasing any key before its own deadline.
+                let ready_priority = if deadline <= now { priority } else { u8::MAX };
+                (ready_priority, deadline, index)
+            });
+        let Some((due, _, index)) = next else {
+            return Ok(Control::Continue);
+        };
+        if due > now {
+            let deadline = due.min(next_binding_check);
+            match wait_for_control(commands, deadline.saturating_duration_since(Instant::now())) {
+                Control::Continue => continue,
+                control => return Ok(control),
             }
+        }
+
+        let key = &keys[index];
+        let vk = key.config.vk_code;
+        let slot = &mut slots[index];
+        match slot.phase {
+            Phase::Ready(scheduled_due) => {
+                let scheduled_start = if independent { scheduled_due } else { now };
+                held.down(index, vk)
+                    .map_err(|error| RunFailure::Key { index, error })?;
+                slot.phase = Phase::Held {
+                    release_due: Instant::now() + press_duration(),
+                    scheduled_start,
+                };
+            }
+            Phase::Held {
+                scheduled_start, ..
+            } => {
+                held.up(vk)
+                    .map_err(|error| RunFailure::Key { index, error })?;
+                slot.completed = slot.completed.saturating_add(1);
+                slot.phase = if independent && reached_limit(config.max_loops, slot.completed) {
+                    set_key_running(key_running, key.index, false);
+                    Phase::Done
+                } else {
+                    let next = next_scheduled_due(scheduled_start, calculate_delay(config, key));
+                    if independent {
+                        Phase::Ready(next)
+                    } else {
+                        Phase::Cooldown(next)
+                    }
+                };
+            }
+            Phase::Cooldown(_) => {
+                set_key_running(key_running, key.index, false);
+                slot.phase = Phase::Done;
+                let next_index = if index + 1 == keys.len() {
+                    completed_cycles = completed_cycles.saturating_add(1);
+                    if reached_limit(config.max_loops, completed_cycles) {
+                        return Ok(Control::Continue);
+                    }
+                    0
+                } else {
+                    index + 1
+                };
+                slots[next_index].phase = Phase::Ready(Instant::now());
+                set_key_running(key_running, keys[next_index].index, true);
+            }
+            Phase::Done => unreachable!("inactive slots cannot have a scheduled event"),
         }
     }
 }
 
-fn stop_independent_workers(
-    stop_workers: &AtomicBool,
-    is_running: &AtomicBool,
-    workers: Vec<JoinHandle<()>>,
-) {
-    stop_workers.store(true, Ordering::Release);
-    is_running.store(false, Ordering::Release);
-    for worker in workers {
-        let _ = worker.join();
+fn queued_control(commands: &Receiver<AppCommand>) -> Control {
+    loop {
+        match commands.try_recv() {
+            Ok(AppCommand::Start) => {}
+            Ok(AppCommand::Exit) | Err(TryRecvError::Disconnected) => return Control::Exit,
+            Ok(AppCommand::Stop | AppCommand::ToggleRunning) => return Control::Stop,
+            Err(TryRecvError::Empty) => return Control::Continue,
+        }
+    }
+}
+
+fn wait_for_control(commands: &Receiver<AppCommand>, duration: Duration) -> Control {
+    match commands.recv_timeout(duration) {
+        Ok(AppCommand::Start) | Err(RecvTimeoutError::Timeout) => Control::Continue,
+        Ok(AppCommand::Exit) | Err(RecvTimeoutError::Disconnected) => Control::Exit,
+        Ok(AppCommand::Stop | AppCommand::ToggleRunning) => Control::Stop,
     }
 }
 
@@ -385,249 +549,7 @@ fn next_scheduled_due(previous_due: Instant, delay: Duration) -> Instant {
     let now = Instant::now();
     previous_due
         .checked_add(delay)
-        .filter(|candidate| *candidate > now)
-        .unwrap_or(now)
-}
-
-fn wait_until_interruptible(
-    deadline: Instant,
-    commands: &Receiver<AppCommand>,
-    is_running: &AtomicBool,
-    status: &RwLock<String>,
-) -> Control {
-    let now = Instant::now();
-    if deadline <= now {
-        return drain_control_commands(commands, is_running, status);
-    }
-    wait_interruptible(deadline.duration_since(now), commands, is_running, status)
-}
-
-fn drain_control_commands(
-    commands: &Receiver<AppCommand>,
-    is_running: &AtomicBool,
-    status: &RwLock<String>,
-) -> Control {
-    loop {
-        match commands.try_recv() {
-            Ok(AppCommand::Start) => {}
-            Ok(AppCommand::Exit) => return Control::Exit,
-            Ok(AppCommand::Stop) | Ok(AppCommand::ToggleRunning) => {
-                is_running.store(false, Ordering::Release);
-                *status.write() = "已停止".to_owned();
-                return Control::Stop;
-            }
-            Err(TryRecvError::Empty) => return Control::Continue,
-            Err(TryRecvError::Disconnected) => return Control::Exit,
-        }
-    }
-}
-/// Interruptible wait with a short high-precision finish.
-fn wait_interruptible(
-    duration: Duration,
-    commands: &Receiver<AppCommand>,
-    is_running: &AtomicBool,
-    status: &RwLock<String>,
-) -> Control {
-    if duration.is_zero() {
-        return drain_control_commands(commands, is_running, status);
-    }
-
-    let deadline_ns = HI_RES_TIMER
-        .now_ns()
-        .saturating_add(duration.as_nanos() as u64);
-    const SPIN_THRESHOLD_NS: u64 = 200_000;
-    const MAX_SLEEP_SLICE: Duration = Duration::from_millis(20);
-
-    loop {
-        match drain_control_commands(commands, is_running, status) {
-            Control::Continue => {}
-            control => return control,
-        }
-
-        let now = HI_RES_TIMER.now_ns();
-        if now >= deadline_ns {
-            return Control::Continue;
-        }
-
-        let remaining_ns = deadline_ns - now;
-        if remaining_ns <= SPIN_THRESHOLD_NS {
-            break;
-        }
-
-        let sleep_ns = (remaining_ns - SPIN_THRESHOLD_NS).min(MAX_SLEEP_SLICE.as_nanos() as u64);
-        match commands.recv_timeout(Duration::from_nanos(sleep_ns)) {
-            Ok(AppCommand::Start) | Err(RecvTimeoutError::Timeout) => {}
-            Ok(AppCommand::Exit) | Err(RecvTimeoutError::Disconnected) => return Control::Exit,
-            Ok(AppCommand::Stop) | Ok(AppCommand::ToggleRunning) => {
-                is_running.store(false, Ordering::Release);
-                *status.write() = "已停止".to_owned();
-                return Control::Stop;
-            }
-        }
-    }
-
-    loop {
-        match drain_control_commands(commands, is_running, status) {
-            Control::Continue => {}
-            control => return control,
-        }
-        if HI_RES_TIMER.now_ns() >= deadline_ns {
-            return Control::Continue;
-        }
-        std::hint::spin_loop();
-    }
-}
-
-fn wait_until_running(deadline: Instant, is_running: &AtomicBool, stop: &AtomicBool) -> Control {
-    let now = Instant::now();
-    if deadline <= now {
-        return running_control(is_running, stop);
-    }
-    wait_running_interruptible(deadline.duration_since(now), is_running, stop)
-}
-
-fn wait_running_interruptible(
-    duration: Duration,
-    is_running: &AtomicBool,
-    stop: &AtomicBool,
-) -> Control {
-    if duration.is_zero() {
-        return running_control(is_running, stop);
-    }
-
-    let deadline_ns = HI_RES_TIMER
-        .now_ns()
-        .saturating_add(duration.as_nanos() as u64);
-    const SPIN_THRESHOLD_NS: u64 = 200_000;
-    const MAX_SLEEP_SLICE: Duration = Duration::from_millis(20);
-
-    loop {
-        match running_control(is_running, stop) {
-            Control::Continue => {}
-            control => return control,
-        }
-
-        let now = HI_RES_TIMER.now_ns();
-        if now >= deadline_ns {
-            return Control::Continue;
-        }
-
-        let remaining_ns = deadline_ns - now;
-        if remaining_ns <= SPIN_THRESHOLD_NS {
-            break;
-        }
-
-        let sleep_ns = (remaining_ns - SPIN_THRESHOLD_NS).min(MAX_SLEEP_SLICE.as_nanos() as u64);
-        thread::sleep(Duration::from_nanos(sleep_ns));
-    }
-
-    loop {
-        match running_control(is_running, stop) {
-            Control::Continue => {}
-            control => return control,
-        }
-        if HI_RES_TIMER.now_ns() >= deadline_ns {
-            return Control::Continue;
-        }
-        std::hint::spin_loop();
-    }
-}
-
-fn running_control(is_running: &AtomicBool, stop: &AtomicBool) -> Control {
-    if stop.load(Ordering::Acquire) || !is_running.load(Ordering::Acquire) {
-        Control::Stop
-    } else {
-        Control::Continue
-    }
-}
-
-fn run_sequential(
-    commands: &Receiver<AppCommand>,
-    config: &Config,
-    keys: &[RunKey],
-    is_running: &AtomicBool,
-    key_running: &RwLock<Vec<bool>>,
-    run_binding: &RunBinding,
-    status: &RwLock<String>,
-) -> Control {
-    let mut completed_cycles = 0u32;
-    loop {
-        for key in keys {
-            set_key_running(key_running, key.index, true);
-            let started_at = Instant::now();
-            match perform_press(commands, key, is_running, run_binding, status) {
-                Ok(control) => {
-                    if control != Control::Continue {
-                        set_key_running(key_running, key.index, false);
-                        return control;
-                    }
-                }
-                Err(error) => {
-                    handle_send_error(key, error, run_binding, status);
-                    set_key_running(key_running, key.index, false);
-                    return Control::Stop;
-                }
-            }
-
-            let next_due = next_scheduled_due(started_at, calculate_delay(config, key));
-            let control = wait_until_interruptible(next_due, commands, is_running, status);
-            set_key_running(key_running, key.index, false);
-            if control != Control::Continue {
-                return control;
-            }
-        }
-
-        completed_cycles = completed_cycles.saturating_add(1);
-        if reached_limit(config.max_loops, completed_cycles) {
-            return Control::Continue;
-        }
-    }
-}
-
-fn perform_press(
-    commands: &Receiver<AppCommand>,
-    key: &RunKey,
-    is_running: &AtomicBool,
-    run_binding: &RunBinding,
-    status: &RwLock<String>,
-) -> Result<Control> {
-    run_binding
-        .binding
-        .with_current_target(&run_binding.snapshot, |target| {
-            input::key_down(target, key.config.vk_code)
-        })?;
-    let control = wait_interruptible(
-        Duration::from_millis(humanizer::next_press_duration() as u64),
-        commands,
-        is_running,
-        status,
-    );
-    let key_up_result = input::key_up(run_binding.snapshot.target(), key.config.vk_code);
-    key_up_result?;
-    ensure_current_binding(run_binding)?;
-    Ok(control)
-}
-
-fn perform_press_running(
-    key: &RunKey,
-    is_running: &AtomicBool,
-    stop: &AtomicBool,
-    run_binding: &RunBinding,
-) -> Result<Control> {
-    run_binding
-        .binding
-        .with_current_target(&run_binding.snapshot, |target| {
-            input::key_down(target, key.config.vk_code)
-        })?;
-    let control = wait_running_interruptible(
-        Duration::from_millis(humanizer::next_press_duration() as u64),
-        is_running,
-        stop,
-    );
-    let key_up_result = input::key_up(run_binding.snapshot.target(), key.config.vk_code);
-    key_up_result?;
-    ensure_current_binding(run_binding)?;
-    Ok(control)
+        .map_or(now, |due| due.max(now))
 }
 
 fn calculate_delay(config: &Config, key: &RunKey) -> Duration {
@@ -644,25 +566,6 @@ fn calculate_delay(config: &Config, key: &RunKey) -> Duration {
 
 fn reached_limit(max_loops: i32, completed: u32) -> bool {
     max_loops >= 0 && completed >= max_loops as u32
-}
-
-fn ensure_current_binding(run_binding: &RunBinding) -> Result<()> {
-    if run_binding.binding.is_current(&run_binding.snapshot) {
-        Ok(())
-    } else {
-        anyhow::bail!("绑定窗口已更改、失效或身份不匹配")
-    }
-}
-
-fn handle_send_error(
-    key: &RunKey,
-    error: anyhow::Error,
-    run_binding: &RunBinding,
-    status: &RwLock<String>,
-) {
-    if run_binding.binding.clear_if_current(&run_binding.snapshot) {
-        *status.write() = format!("按键 [{}] 发送失败: {error}", key.config.key_name);
-    }
 }
 
 fn set_key_running(key_running: &RwLock<Vec<bool>>, index: usize, running: bool) {
@@ -689,6 +592,274 @@ fn set_stopped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{channel, Sender};
+
+    #[derive(Default)]
+    struct FakeTarget {
+        events: Mutex<Vec<(u16, bool)>>,
+        notify_down: Option<Sender<()>>,
+        stop_on_check: Option<Sender<AppCommand>>,
+        exit_on_down: Option<Sender<AppCommand>>,
+        fail_up: bool,
+        invalidate_after_up: bool,
+        invalid: AtomicBool,
+    }
+
+    impl PressTarget for FakeTarget {
+        fn still_current(&self) -> bool {
+            if let Some(commands) = self.stop_on_check.as_ref() {
+                commands.send(AppCommand::Stop).unwrap();
+            }
+            !self.invalid.load(Ordering::Relaxed)
+        }
+
+        fn down(&self, vk: u16) -> Result<()> {
+            self.events.lock().push((vk, true));
+            if let Some(notify) = &self.notify_down {
+                notify.send(()).unwrap();
+            }
+            if let Some(commands) = &self.exit_on_down {
+                commands.send(AppCommand::Exit).unwrap();
+            }
+            Ok(())
+        }
+
+        fn up(&self, vk: u16) -> Result<()> {
+            self.events.lock().push((vk, false));
+            if self.invalidate_after_up {
+                self.invalid.store(true, Ordering::Relaxed);
+            }
+            if self.fail_up {
+                anyhow::bail!("simulated KeyUp failure");
+            }
+            Ok(())
+        }
+    }
+
+    fn test_keys(vks: &[u16], base_delay: u32) -> Vec<RunKey> {
+        vks.iter()
+            .enumerate()
+            .map(|(index, &vk_code)| RunKey {
+                index,
+                config: KeyConfig {
+                    vk_code,
+                    base_delay,
+                    random_range: 0,
+                    ..KeyConfig::default()
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn independent_slots_sharing_a_key_finish_without_overlapping_presses() {
+        let (_commands, rx) = channel();
+        let running = RwLock::new(vec![false; KEY_SLOT_COUNT]);
+        let target = FakeTarget::default();
+        let config = Config {
+            independent_loop: true,
+            max_loops: 1,
+            ..Config::default()
+        };
+        let keys = test_keys(&[65, 65, 66], 30);
+        let outcome = run_schedule(&rx, &config, &keys, &running, &target, || {
+            Duration::from_millis(12)
+        });
+        assert_eq!(outcome.control, Control::Continue);
+        assert!(outcome.failure.is_none());
+        let events = target.events.lock();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|&&(vk, _)| vk == 65)
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![(65, true), (65, false), (65, true), (65, false)]
+        );
+        assert_eq!(events.len(), 6);
+        assert!(running.read().iter().all(|&running| !running));
+    }
+
+    #[test]
+    fn exit_during_sequential_hold_survives_a_release_failure() {
+        let (commands, rx) = channel();
+        let target = FakeTarget {
+            exit_on_down: Some(commands),
+            fail_up: true,
+            ..FakeTarget::default()
+        };
+        let config = Config {
+            independent_loop: false,
+            ..Config::default()
+        };
+        let outcome = run_schedule(
+            &rx,
+            &config,
+            &test_keys(&[65, 66], 5000),
+            &RwLock::new(vec![false; KEY_SLOT_COUNT]),
+            &target,
+            || Duration::from_secs(30),
+        );
+        assert_eq!(outcome.control, Control::Exit);
+        assert!(matches!(
+            outcome.failure,
+            Some(RunFailure::Key { index: 0, .. })
+        ));
+        assert_eq!(*target.events.lock(), vec![(65, true), (65, false)]);
+    }
+
+    #[test]
+    fn stop_wakes_long_holds_and_releases_each_pressed_key() {
+        let (commands, rx) = channel();
+        let (notify, downs) = channel();
+        let (finished, outcome) = channel();
+        let worker = thread::spawn(move || {
+            let target = FakeTarget {
+                notify_down: Some(notify),
+                ..FakeTarget::default()
+            };
+            let result = run_schedule(
+                &rx,
+                &Config::default(),
+                &test_keys(&[65, 66], 60_000),
+                &RwLock::new(vec![false; KEY_SLOT_COUNT]),
+                &target,
+                || Duration::from_secs(30),
+            );
+            finished.send((result, target.events.into_inner())).unwrap();
+        });
+        downs.recv_timeout(Duration::from_secs(3)).unwrap();
+        downs.recv_timeout(Duration::from_secs(3)).unwrap();
+        commands.send(AppCommand::Stop).unwrap();
+        let (result, events) = outcome.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result.control, Control::Stop);
+        assert!(result.failure.is_none());
+        assert_eq!(
+            events,
+            vec![(65, true), (66, true), (65, false), (66, false)]
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn binding_loss_stops_well_before_the_next_scheduled_press() {
+        let _guard = humanizer::TEST_LOCK.lock();
+        let (_commands, rx) = channel();
+        let (finished, outcome) = channel();
+        let worker = thread::spawn(move || {
+            let target = FakeTarget {
+                invalidate_after_up: true,
+                ..FakeTarget::default()
+            };
+            let config = Config {
+                independent_loop: true,
+                max_loops: -1,
+                global_random_delay: 0,
+                ..Config::default()
+            };
+            let result = run_schedule(
+                &rx,
+                &config,
+                &test_keys(&[65], 60_000),
+                &RwLock::new(vec![false; KEY_SLOT_COUNT]),
+                &target,
+                || Duration::ZERO,
+            );
+            finished.send((result, target.events.into_inner())).unwrap();
+        });
+        let (result, events) = outcome.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(result.control, Control::Stop);
+        assert!(matches!(result.failure, Some(RunFailure::BindingInvalid)));
+        assert_eq!(events, vec![(65, true), (65, false)]);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn twenty_waiting_slots_share_one_binding_check_and_stay_interruptible() {
+        let _guard = humanizer::TEST_LOCK.lock();
+        let (commands, rx) = channel();
+        let (finished, outcomes) = channel();
+        let worker = thread::spawn(move || {
+            let target = FakeTarget {
+                stop_on_check: Some(commands),
+                ..FakeTarget::default()
+            };
+            let config = Config {
+                independent_loop: true,
+                max_loops: -1,
+                global_random_delay: 0,
+                ..Config::default()
+            };
+            let vks: Vec<_> = (65..65 + KEY_SLOT_COUNT as u16).collect();
+            let result = run_schedule(
+                &rx,
+                &config,
+                &test_keys(&vks, 60_000),
+                &RwLock::new(vec![false; KEY_SLOT_COUNT]),
+                &target,
+                || Duration::ZERO,
+            );
+            finished.send((result, target.events.into_inner())).unwrap();
+        });
+
+        let (result, events) = outcomes.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(result.control, Control::Stop);
+        assert!(result.failure.is_none());
+        assert_eq!(events.len(), KEY_SLOT_COUNT * 2);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn sequential_cycles_finish_each_press_before_starting_the_next() {
+        let _guard = humanizer::TEST_LOCK.lock();
+        let (_commands, rx) = channel();
+        let config = Config {
+            independent_loop: false,
+            max_loops: 2,
+            global_random_delay: 0,
+            ..Config::default()
+        };
+        let target = FakeTarget::default();
+        let result = run_schedule(
+            &rx,
+            &config,
+            &test_keys(&[66, 65], 20),
+            &RwLock::new(vec![false; KEY_SLOT_COUNT]),
+            &target,
+            || Duration::ZERO,
+        );
+        assert_eq!(result.control, Control::Continue);
+        assert_eq!(
+            *target.events.lock(),
+            [(66, true), (66, false), (65, true), (65, false)].repeat(2),
+        );
+    }
+
+    #[test]
+    fn dropping_idle_engine_stops_with_other_senders_still_alive() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let engine = AutomationEngine::spawn(
+                receiver,
+                sender.clone(),
+                Arc::new(RwLock::new(Config::default())),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(RwLock::new(vec![false; KEY_SLOT_COUNT])),
+                Arc::new(window::WindowBinding::default()),
+                Arc::new(RwLock::new(String::new())),
+                Arc::new(RwLock::new(AppPreferences::default())),
+                Arc::new(Mutex::new(())),
+            )
+            .unwrap();
+            drop(engine);
+            done_tx.send(()).unwrap();
+            drop(sender);
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("engine Drop must wake its idle receiver");
+    }
 
     #[test]
     fn loop_limit_is_inclusive() {
@@ -718,12 +889,5 @@ mod tests {
             let delay = calculate_delay(&config, &key).as_millis();
             assert!((700..=1300).contains(&delay));
         }
-    }
-
-    #[test]
-    fn hi_res_timer_is_monotonic() {
-        let t1 = HI_RES_TIMER.now_ns();
-        let t2 = HI_RES_TIMER.now_ns();
-        assert!(t2 >= t1, "QPC timer should be monotonic");
     }
 }

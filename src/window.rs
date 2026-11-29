@@ -4,7 +4,9 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::Arc;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -280,12 +282,76 @@ pub fn restore_own_main_window() -> bool {
     unsafe {
         let hwnd = HWND(hwnd as *mut _);
         let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        keep_title_bar_on_screen(hwnd);
         let _ = ShowWindowAsync(hwnd, SW_SHOW);
         let _ = InvalidateRect(hwnd, None, true);
-        let _ = UpdateWindow(hwnd);
         let _ = SetForegroundWindow(hwnd);
     }
     true
+}
+
+pub fn check_own_window_placement() -> bool {
+    let Some(hwnd) = find_own_hwnd() else {
+        return false;
+    };
+    // SAFETY: hwnd is a top-level window belonging to the current process.
+    unsafe { keep_title_bar_on_screen(HWND(hwnd as *mut _)) };
+    true
+}
+
+unsafe fn keep_title_bar_on_screen(hwnd: HWND) {
+    if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+        return;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return;
+    }
+    let title = RECT {
+        bottom: rect.bottom.min(rect.top.saturating_add(32)),
+        ..rect
+    };
+    let monitor = MonitorFromRect(&title, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return;
+    }
+    let work = info.rcWork;
+    let visible_title_width = title
+        .right
+        .min(work.right)
+        .saturating_sub(title.left.max(work.left));
+    if visible_title_width >= 100 && title.top >= work.top && title.bottom <= work.bottom {
+        return;
+    }
+    let max_x = work
+        .right
+        .saturating_sub(rect.right.saturating_sub(rect.left))
+        .max(work.left);
+    let max_y = work
+        .bottom
+        .saturating_sub(rect.bottom.saturating_sub(rect.top))
+        .max(work.top);
+    let _ = SetWindowPos(
+        hwnd,
+        HWND::default(),
+        rect.left.clamp(work.left, max_x),
+        rect.top.clamp(work.top, max_y),
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+pub fn wake_own_main_window() {
+    if let Some(hwnd) = find_own_hwnd() {
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd as *mut _), WM_PAINT, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 pub fn hide_own_main_window() -> bool {
@@ -293,6 +359,20 @@ pub fn hide_own_main_window() -> bool {
         return false;
     };
     unsafe { ShowWindowAsync(HWND(hwnd as *mut _), SW_HIDE).as_bool() }
+}
+
+pub fn request_own_main_window_close() -> bool {
+    let Some(hwnd) = find_own_hwnd() else {
+        return false;
+    };
+    // Post, never send synchronously: shutdown joins the tray/activation workers.
+    // A hidden window does not receive implicit WM_PAINT, so explicitly enqueue
+    // one after WM_CLOSE to let eframe process and persist the close request.
+    unsafe {
+        let hwnd = HWND(hwnd as *mut _);
+        PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
+            && PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0)).is_ok()
+    }
 }
 
 fn is_shell_or_desktop(hwnd: HWND) -> bool {

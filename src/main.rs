@@ -9,7 +9,9 @@ mod hotkey;
 mod humanizer;
 mod icon;
 mod input;
+mod key_capture;
 mod logging;
+mod profiles;
 mod single_instance;
 mod stealth;
 mod taskbar;
@@ -31,11 +33,6 @@ pub enum AppCommand {
     Stop,
     Exit,
     ToggleRunning,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UiAction {
-    CapturedKey(u16),
 }
 
 struct AppState {
@@ -70,38 +67,32 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let started_by_autostart = std::env::args_os().any(|arg| arg == "--autostart");
-    logging::log_startup(started_by_autostart);
-    logging::log_event("renderer", "requested=glow");
-    configure_taskbar_identity();
-
-    config::initialize_store()?;
-
     let instance = match single_instance::SingleInstance::try_acquire(!started_by_autostart) {
         Ok(Some(instance)) => instance,
-        Ok(None) => {
-            logging::log_event(
-                "single_instance",
-                if started_by_autostart {
-                    "existing instance found; autostart instance exits silently"
-                } else {
-                    "existing instance found; activation requested"
-                },
-            );
-            return Ok(());
-        }
+        Ok(None) => return Ok(()),
         Err(error) => {
             logging::log_error("single_instance", &error);
             return Err(error.into());
         }
     };
 
+    logging::log_startup(started_by_autostart);
+    logging::log_event("renderer", "requested=glow");
+    configure_taskbar_identity();
+    config::initialize_store()?;
+    let session_log = logging::SessionLog::start();
     let mut preferences = config::load_preferences();
     let (initial_config, initial_status) =
         match config::load_named_config(&preferences.selected_config) {
-            Ok(config) => (
-                config,
-                format!("配置 [{}] 已加载", preferences.selected_config),
-            ),
+            Ok(config) => {
+                if let Ok(name) = config::existing_config_name(&preferences.selected_config) {
+                    preferences.selected_config = name;
+                }
+                (
+                    config,
+                    format!("配置 [{}] 已加载", preferences.selected_config),
+                )
+            }
             Err(error) => {
                 logging::log_error("load_initial_config", &error);
                 preferences.selected_config = config::DEFAULT_CONFIG_NAME.to_owned();
@@ -121,21 +112,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = Arc::new(AppState::new(initial_config, preferences, initial_status));
     let (command_tx, command_rx) = std::sync::mpsc::channel::<AppCommand>();
-    let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiAction>();
+    let profile_switcher = profiles::ProfileSwitcher::spawn(
+        state.config.clone(),
+        state.preferences.clone(),
+        state.status.clone(),
+    )?;
 
     humanizer::init();
     let mut engine = engine::AutomationEngine::spawn(
         command_rx,
+        command_tx.clone(),
         state.config.clone(),
         state.is_running.clone(),
         state.key_running.clone(),
         state.bound_window.clone(),
         state.status.clone(),
+        state.preferences.clone(),
+        profile_switcher.handle().edit_gate.clone(),
     )?;
 
     let hooks = match hook::GlobalHooks::install(
         command_tx.clone(),
-        ui_tx,
+        profile_switcher.handle(),
         state.bound_window.clone(),
         state.status.clone(),
     ) {
@@ -151,29 +149,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         state.config.clone(),
         state.preferences.clone(),
         command_tx.clone(),
-        ui_rx,
         state.is_running.clone(),
         state.key_running.clone(),
+        engine.active_profile(),
         state.bound_window.clone(),
         state.status.clone(),
         instance.activation_handle(),
-        hooks.is_some(),
         started_by_autostart,
+        profile_switcher.handle(),
     );
 
+    logging::log_event(
+        "gui_exit",
+        if gui_result.is_ok() {
+            "event loop returned normally"
+        } else {
+            "event loop returned an error"
+        },
+    );
     let _ = command_tx.send(AppCommand::Exit);
     drop(hooks);
+    drop(profile_switcher);
     engine.join();
 
-    let preferences = state.preferences.read().clone();
-    if let Err(error) = config::save_named_config(&preferences.selected_config, &state.config) {
-        logging::log_error("save_config_on_exit", &error);
-    }
-    if let Err(error) = config::save_preferences(&preferences) {
-        logging::log_error("save_preferences_on_exit", &error);
-    }
-
     gui_result?;
+    logging::log_event("shutdown", "clean shutdown complete");
+    session_log.finish();
     Ok(())
 }
 
