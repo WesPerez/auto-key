@@ -2,14 +2,18 @@
   "keys": [
     {
       "enabled": true,
-      "vk_code": 65,
-      "key_name": "A键",
+      "rapid_fire": false,
+      "vk_code": 83,
+      "key_name": "S键",
+      "combo_prefix": [65, 68, 71],
+      "combo_min_interval_ms": {"71": 20000},
       "base_delay": 1000,
       "random_range": 200
     }
   ],
   "independent_loop": true,
   "global_random_delay": 100,
+  "rapid_interval_ms": 20,
   "max_loops": -1,
   "timing_variation_level": 2
 }

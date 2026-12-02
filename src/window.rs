@@ -1,8 +1,12 @@
 use anyhow::{bail, Context, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -53,9 +57,97 @@ pub struct BoundWindow {
     class_name: String,
     title_at_bind: String,
     process: Arc<ProcessHandle>,
+    key_presses: Arc<KeyPressHistory>,
+    #[cfg(test)]
+    test_focus: Option<isize>,
+}
+
+#[derive(Debug)]
+struct KeyPressHistory {
+    started: Instant,
+    keys: [KeyPress; 255],
+}
+
+#[derive(Debug, Default)]
+struct KeyPress {
+    physical: AtomicU64,
+    sent: Mutex<u64>,
+}
+
+impl KeyPressHistory {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            keys: std::array::from_fn(|_| KeyPress::default()),
+        }
+    }
+
+    fn timestamp(&self) -> u64 {
+        // A zero timestamp means the key has never been observed.
+        (self.started.elapsed().as_nanos() as u64).saturating_add(1)
+    }
+
+    fn physical_down(&self, vk: u16) {
+        if let Some(key) = self.keys.get(usize::from(vk)).filter(|_| vk != 0) {
+            key.physical.fetch_max(self.timestamp(), Ordering::Release);
+        }
+    }
+
+    fn try_key_down(
+        &self,
+        vk: u16,
+        interval_ms: u32,
+        send: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
+        let key = self
+            .keys
+            .get(usize::from(vk))
+            .filter(|_| vk != 0)
+            .context("无效的按键时间记录键码")?;
+        key.try_send(interval_ms, || self.timestamp(), send)
+    }
+}
+
+impl KeyPress {
+    fn try_send(
+        &self,
+        interval_ms: u32,
+        timestamp: impl Fn() -> u64,
+        send: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
+        // Serialize generated output per key without blocking physical input.
+        let mut sent = self.sent.lock();
+        let now = timestamp();
+        let last = (*sent).max(self.physical.load(Ordering::Acquire));
+        if last != 0 && now.saturating_sub(last) < u64::from(interval_ms) * 1_000_000 {
+            return Ok(false);
+        }
+        send()?;
+        *sent = timestamp();
+        Ok(true)
+    }
+}
+
+pub(crate) struct KeyboardFocus {
+    pub(crate) foreground: HWND,
+    pub(crate) active: HWND,
+    pub(crate) focused: HWND,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyboardTarget {
+    pub(crate) hwnd: HWND,
+    pub(crate) thread_id: u32,
 }
 
 impl BoundWindow {
+    pub(crate) fn thread_id(&self) -> u32 {
+        self.thread_id
+    }
+    pub(crate) fn send_repeat(&self, vk: u16, send: impl FnOnce() -> Result<()>) -> Result<bool> {
+        self.key_presses.try_key_down(vk, 0, send)
+    }
+
     pub fn hwnd(&self) -> isize {
         self.hwnd
     }
@@ -80,6 +172,87 @@ impl BoundWindow {
             && thread_id == self.thread_id
             && get_window_class(self.hwnd).is_some_and(|name| name == self.class_name)
     }
+
+    pub(crate) fn foreground_keyboard_focus(&self) -> Option<KeyboardFocus> {
+        #[cfg(test)]
+        if let Some(focused) = self.test_focus {
+            let root = HWND(self.hwnd as *mut _);
+            return Some(KeyboardFocus {
+                foreground: root,
+                active: root,
+                focused: HWND(focused as *mut _),
+            });
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            GetGUIThreadInfo(self.thread_id, &mut info).ok()?;
+            Some(KeyboardFocus {
+                foreground: GetForegroundWindow(),
+                active: info.hwndActive,
+                focused: info.hwndFocus,
+            })
+        }
+    }
+
+    pub(crate) fn keyboard_target(&self, focus: KeyboardFocus) -> Option<KeyboardTarget> {
+        let root = HWND(self.hwnd as *mut _);
+        if focus.foreground != root || focus.active != root {
+            return None;
+        }
+        if focus.focused == root || focus.focused.0.is_null() {
+            return Some(KeyboardTarget {
+                hwnd: root,
+                thread_id: self.thread_id,
+            });
+        }
+        let (thread_id, process_id) = window_owner(focus.focused.0 as isize)?;
+        if process_id != self.process_id || !unsafe { IsChild(root, focus.focused) }.as_bool() {
+            return None;
+        }
+        Some(KeyboardTarget {
+            hwnd: focus.focused,
+            thread_id,
+        })
+    }
+
+    pub(crate) fn owns_keyboard_target(&self, recipient: KeyboardTarget) -> bool {
+        let root = HWND(self.hwnd as *mut _);
+        self.validate()
+            && (recipient.hwnd == root || unsafe { IsChild(root, recipient.hwnd) }.as_bool())
+            && window_owner(recipient.hwnd.0 as isize)
+                == Some((recipient.thread_id, self.process_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_for_test(hwnd: HWND) -> Result<Self> {
+        Self::capture_identity(hwnd.0 as isize)
+    }
+
+    fn capture_identity(hwnd: isize) -> Result<Self> {
+        let (thread_id, process_id) = window_owner(hwnd).context("无法读取目标窗口身份")?;
+        let class_name = get_window_class(hwnd).context("无法读取目标窗口类")?;
+        if class_name.is_empty() {
+            bail!("目标窗口类为空");
+        }
+        let target = Self {
+            hwnd,
+            process_id,
+            thread_id,
+            class_name,
+            title_at_bind: get_window_title(hwnd),
+            process: Arc::new(ProcessHandle::open(process_id)?),
+            key_presses: Arc::new(KeyPressHistory::new()),
+            #[cfg(test)]
+            test_focus: None,
+        };
+        if !target.validate() {
+            bail!("目标窗口在绑定过程中已变化，请重试");
+        }
+        Ok(target)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -89,8 +262,20 @@ pub struct BindingSnapshot {
 }
 
 impl BindingSnapshot {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
     pub fn target(&self) -> &BoundWindow {
         &self.target
+    }
+
+    pub(crate) fn try_key_down(
+        &self,
+        vk: u16,
+        interval_ms: u32,
+        send: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
+        self.target.key_presses.try_key_down(vk, interval_ms, send)
     }
 }
 
@@ -106,11 +291,24 @@ pub struct WindowBinding {
 }
 
 impl WindowBinding {
+    #[cfg(test)]
+    pub(crate) fn for_hidden_window(hwnd: HWND, focus: HWND) -> Self {
+        let mut target = BoundWindow::capture_for_test(hwnd).unwrap();
+        target.test_focus = Some(focus.0 as isize);
+        Self {
+            state: RwLock::new(BindingState {
+                generation: 1,
+                target: Some(target),
+            }),
+        }
+    }
+
     pub fn bind_candidate(&self, hwnd: isize) -> Result<BindingSnapshot> {
         let target = capture_bound_window(hwnd)?;
         let mut state = self.state.write();
         state.generation = state.generation.wrapping_add(1);
         state.target = Some(target.clone());
+        crate::resident::settings_changed();
         Ok(BindingSnapshot {
             generation: state.generation,
             target,
@@ -121,6 +319,7 @@ impl WindowBinding {
         let mut state = self.state.write();
         state.generation = state.generation.wrapping_add(1);
         state.target = None;
+        crate::resident::settings_changed();
     }
 
     pub fn snapshot(&self) -> Option<BindingSnapshot> {
@@ -129,6 +328,18 @@ impl WindowBinding {
             generation: state.generation,
             target,
         })
+    }
+
+    pub(crate) fn observe_physical_down(&self, vk: u16, foreground: impl FnOnce() -> isize) {
+        // A binding write replaces the entire history. The keyboard hook must
+        // never wait for the writer or validate a window while holding this lock.
+        if let Some(state) = self.state.try_read() {
+            if let Some(target) = &state.target {
+                if foreground() == target.hwnd {
+                    target.key_presses.physical_down(vk);
+                }
+            }
+        }
     }
 
     pub fn is_current(&self, snapshot: &BindingSnapshot) -> bool {
@@ -144,6 +355,7 @@ impl WindowBinding {
         }
         state.generation = state.generation.wrapping_add(1);
         state.target = None;
+        crate::resident::settings_changed();
         true
     }
 
@@ -191,23 +403,7 @@ fn get_window_class(hwnd: isize) -> Option<String> {
 
 fn capture_bound_window(hwnd: isize) -> Result<BoundWindow> {
     let hwnd = bindable_root_hwnd(hwnd).context("未找到可绑定的目标窗口")?;
-    let (thread_id, process_id) = window_owner(hwnd).context("无法读取目标窗口身份")?;
-    let class_name = get_window_class(hwnd).context("无法读取目标窗口类")?;
-    if class_name.is_empty() {
-        bail!("目标窗口类为空");
-    }
-    let target = BoundWindow {
-        hwnd,
-        process_id,
-        thread_id,
-        class_name,
-        title_at_bind: get_window_title(hwnd),
-        process: Arc::new(ProcessHandle::open(process_id)?),
-    };
-    if !target.validate() {
-        bail!("目标窗口在绑定过程中已变化，请重试");
-    }
-    Ok(target)
+    BoundWindow::capture_identity(hwnd)
 }
 
 pub fn is_own_process_window(hwnd: isize) -> bool {
@@ -464,6 +660,80 @@ unsafe extern "system" fn find_own_main_window(hwnd: HWND, lparam: LPARAM) -> BO
 mod tests {
     use super::*;
 
+    #[test]
+    fn minimum_interval_uses_last_physical_or_successful_generated_down() {
+        const MS: u64 = 1_000_000;
+        let key = KeyPress::default();
+        let now = |ms| move || ms * MS;
+        assert!(key.try_send(20, now(3), || bail!("send failed")).is_err());
+        assert!(key.try_send(20, now(4), || Ok(())).unwrap());
+        assert!(!key.try_send(20, now(23), || unreachable!()).unwrap());
+        assert!(key.try_send(0, now(23), || Ok(())).unwrap());
+        assert!(!key.try_send(20, now(42), || unreachable!()).unwrap());
+        key.physical.store(40 * MS, Ordering::Release);
+        assert!(!key.try_send(20, now(59), || unreachable!()).unwrap());
+        assert!(key.try_send(20, now(60), || Ok(())).unwrap());
+    }
+
+    #[test]
+    fn physical_down_marks_only_the_matching_binding_and_resets_on_rebind() {
+        const G: u16 = 71;
+        const A: u16 = 65;
+        const D: u16 = 68;
+        let binding = WindowBinding::default();
+        {
+            let mut state = binding.state.write();
+            state.generation = 1;
+            state.target = Some(dummy_target(1));
+        }
+        let first = binding.snapshot().unwrap();
+        binding.observe_physical_down(G, || 2);
+        assert!(first.try_key_down(G, 60_000, || Ok(())).unwrap());
+        assert!(first.try_key_down(A, 60_000, || Ok(())).unwrap());
+        let other_clone = binding.snapshot().unwrap();
+        binding.observe_physical_down(D, || 1);
+        assert!(!other_clone
+            .try_key_down(G, 60_000, || unreachable!())
+            .unwrap());
+        assert!(!other_clone
+            .try_key_down(A, 60_000, || unreachable!())
+            .unwrap());
+        assert!(!other_clone
+            .try_key_down(D, 60_000, || unreachable!())
+            .unwrap());
+        {
+            let mut state = binding.state.write();
+            state.generation = 2;
+            state.target = Some(dummy_target(2));
+        }
+        binding.observe_physical_down(G, || 1);
+        let second = binding.snapshot().unwrap();
+        assert!(second
+            .try_key_down(G, 60_000, || {
+                // A physical event may arrive while a generated send owns its lock.
+                binding.observe_physical_down(G, || 2);
+                Ok(())
+            })
+            .unwrap());
+        assert!(!second.try_key_down(G, 60_000, || unreachable!()).unwrap());
+        assert!(second.try_key_down(D, 60_000, || Ok(())).unwrap());
+    }
+
+    #[test]
+    fn concurrent_generated_downs_share_one_minimum_interval() {
+        let key = KeyPress::default();
+        let start = std::sync::Barrier::new(2);
+        let wins = std::thread::scope(|scope| {
+            let attempt = || {
+                start.wait();
+                key.try_send(20_000, || 1, || Ok(())).unwrap()
+            };
+            let other = scope.spawn(attempt);
+            [attempt(), other.join().unwrap()]
+        });
+        assert_eq!(wins.into_iter().filter(|&won| won).count(), 1);
+    }
+
     fn dummy_target(hwnd: isize) -> BoundWindow {
         let process_id = unsafe { GetCurrentProcessId() };
         BoundWindow {
@@ -473,6 +743,8 @@ mod tests {
             class_name: "test".to_owned(),
             title_at_bind: "test".to_owned(),
             process: Arc::new(ProcessHandle::open(process_id).unwrap()),
+            key_presses: Arc::new(KeyPressHistory::new()),
+            test_focus: None,
         }
     }
 

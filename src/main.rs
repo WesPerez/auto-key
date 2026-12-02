@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alt_diagnostics;
 mod autostart;
+mod combo;
 mod config;
 mod engine;
 mod gui;
@@ -11,7 +13,10 @@ mod icon;
 mod input;
 mod key_capture;
 mod logging;
+mod output_gate;
 mod profiles;
+mod rapid_fire;
+mod resident;
 mod single_instance;
 mod stealth;
 mod taskbar;
@@ -31,6 +36,7 @@ pub const APP_USER_MODEL_ID: &str = "WesPerez.AutoKeyRust";
 pub enum AppCommand {
     Start,
     Stop,
+    BindingChanged,
     Exit,
     ToggleRunning,
 }
@@ -81,6 +87,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     configure_taskbar_identity();
     config::initialize_store()?;
     let session_log = logging::SessionLog::start();
+    let alt_diagnostics = alt_diagnostics::Session::start();
     let mut preferences = config::load_preferences();
     let (initial_config, initial_status) =
         match config::load_named_config(&preferences.selected_config) {
@@ -119,6 +126,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     humanizer::init();
+    let output = Arc::new(output_gate::OutputGate::default());
     let mut engine = engine::AutomationEngine::spawn(
         command_rx,
         command_tx.clone(),
@@ -129,6 +137,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         state.status.clone(),
         state.preferences.clone(),
         profile_switcher.handle().edit_gate.clone(),
+        output.clone(),
     )?;
 
     let hooks = match hook::GlobalHooks::install(
@@ -145,6 +154,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let resident = resident::Resident::start(
+        state.config.clone(),
+        state.bound_window.clone(),
+        output,
+        state.status.clone(),
+    )?;
     let gui_result = gui::run_gui(
         state.config.clone(),
         state.preferences.clone(),
@@ -168,9 +183,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     let _ = command_tx.send(AppCommand::Exit);
+    drop(resident);
     drop(hooks);
     drop(profile_switcher);
     engine.join();
+    drop(alt_diagnostics);
 
     gui_result?;
     logging::log_event("shutdown", "clean shutdown complete");

@@ -1,4 +1,4 @@
-use crate::hotkey::{normalize_vk, VK_ALT, VK_CONTROL};
+use crate::hotkey::{is_modifier, normalize_vk, VK_ALT, VK_CONTROL};
 use crate::key_capture::recording_in;
 use crate::profiles::ProfileHandle;
 use crate::{window, AppCommand};
@@ -37,11 +37,34 @@ thread_local! {
 }
 
 struct HookState {
-    commands: Sender<AppCommand>,
     profiles: ProfileHandle,
-    bindings: mpsc::SyncSender<Option<isize>>,
+    bound_window: Arc<window::WindowBinding>,
+    actions: Sender<HookAction>,
     input: KeyboardState,
     right_drag: Option<POINT>,
+}
+
+enum HookAction {
+    Bind(Option<isize>),
+    Toggle,
+}
+
+impl HookAction {
+    // Binding and the next Alt release are observed by one hook thread. Keep
+    // that order through validation, the binding change and the subsequent Toggle.
+    fn dispatch(self, commands: &Sender<AppCommand>, bind: impl FnOnce(Option<isize>) -> bool) {
+        let command = match self {
+            Self::Toggle => {
+                crate::alt_diagnostics::record("release=accepted");
+                AppCommand::ToggleRunning
+            }
+            Self::Bind(candidate) if bind(candidate) => AppCommand::BindingChanged,
+            Self::Bind(_) => return,
+        };
+        if commands.send(command).is_err() && command == AppCommand::ToggleRunning {
+            crate::alt_diagnostics::record("engine=unavailable");
+        }
+    }
 }
 
 #[derive(Default)]
@@ -50,7 +73,54 @@ struct KeyboardState {
     // modifiers must reach Windows unchanged.
     suppressed: Vec<SuppressedKey>,
     pressed: Vec<u16>,
-    solo_alt_foreground: Option<isize>,
+    combo_held: Vec<(u16, u64)>,
+    repeat_shortcut_held: bool,
+    alt: Option<Result<Foreground, AltSkip>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Foreground {
+    hwnd: isize,
+    pid: u32,
+}
+
+impl Foreground {
+    fn at(hwnd: isize) -> Self {
+        let mut pid = 0;
+        if hwnd != 0 {
+            unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) };
+        }
+        Self { hwnd, pid }
+    }
+
+    fn same_app(self, other: Self) -> bool {
+        if self.pid != 0 && other.pid != 0 {
+            self.pid == other.pid
+        } else {
+            self.hwnd != 0 && self.hwnd == other.hwnd
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AltSkip {
+    Chord,
+    Recording,
+    NoForeground,
+    ForegroundChanged,
+    MissingDown,
+}
+
+impl AltSkip {
+    fn trace(self) -> &'static str {
+        match self {
+            Self::Chord => "release=other_input",
+            Self::Recording => "release=recording",
+            Self::NoForeground => "release=no_foreground",
+            Self::ForegroundChanged => "release=foreground_changed",
+            Self::MissingDown => "release=missing_down",
+        }
+    }
 }
 
 struct SuppressedKey {
@@ -60,18 +130,63 @@ struct SuppressedKey {
 }
 
 impl KeyboardState {
-    fn cancel_alt(&mut self) {
-        self.solo_alt_foreground = None;
+    fn combo_release(&mut self, key: u16) -> Option<u64> {
+        let pos = self.combo_held.iter().position(|(held, _)| *held == key)?;
+        Some(self.combo_held.swap_remove(pos).1)
     }
 
-    fn alt_down(&mut self, first_press: bool, other_input_down: bool, foreground: isize) {
-        if first_press {
-            self.solo_alt_foreground = (!other_input_down && foreground != 0).then_some(foreground);
+    fn repeat_shortcut_down(
+        &mut self,
+        key: u16,
+        first_press: bool,
+        chord: impl FnOnce() -> bool,
+        toggle: impl FnOnce(),
+    ) -> bool {
+        if key != VK_Z {
+            return false;
+        }
+        if self.repeat_shortcut_held {
+            return true;
+        }
+        if first_press && chord() {
+            self.repeat_shortcut_held = true;
+            toggle();
+            return true;
+        }
+        false
+    }
+
+    fn repeat_shortcut_up(&mut self, key: u16) -> bool {
+        key == VK_Z && std::mem::take(&mut self.repeat_shortcut_held)
+    }
+
+    fn cancel_alt(&mut self) {
+        if matches!(self.alt, Some(Ok(_))) {
+            self.alt = Some(Err(AltSkip::Chord));
         }
     }
 
-    fn alt_up(&mut self, foreground: isize) -> bool {
-        self.solo_alt_foreground.take() == Some(foreground)
+    fn alt_down(&mut self, first_press: bool, other_input_down: bool, foreground: Foreground) {
+        if first_press {
+            self.alt = Some(if other_input_down {
+                Err(AltSkip::Chord)
+            } else if foreground.hwnd == 0 {
+                Err(AltSkip::NoForeground)
+            } else {
+                Ok(foreground)
+            });
+        }
+    }
+
+    fn alt_up(&mut self, foreground: Foreground) -> Result<(), AltSkip> {
+        let start = self.alt.take().unwrap_or(Err(AltSkip::MissingDown))?;
+        if foreground.hwnd == 0 {
+            Err(AltSkip::NoForeground)
+        } else if start.same_app(foreground) {
+            Ok(())
+        } else {
+            Err(AltSkip::ForegroundChanged)
+        }
     }
 
     fn repeat_is_suppressed(&mut self, key: u16, foreground: isize, timestamp: u32) -> bool {
@@ -155,29 +270,34 @@ impl GlobalHooks {
         // Hooks capture the candidate handle only for the binding gestures.
         // Opening the process and validating its identity belong to the
         // worker; it won't resolve the pointer to a different window later.
-        let (binding_tx, binding_rx) = mpsc::sync_channel::<Option<isize>>(8);
-        let bind_commands = command_sender.clone();
+        // Only completed selection gestures and accepted Alt releases enter this
+        // FIFO. A pending binding check must not drop a later Start/Stop.
+        let (action_tx, action_rx) = mpsc::channel::<HookAction>();
+        let binding_worker_window = bound_window.clone();
         let bindings = thread::Builder::new()
             .name("window-binding".to_owned())
             .spawn(move || {
-                while let Ok(candidate) = binding_rx.recv() {
-                    let result = candidate
-                        .ok_or_else(|| anyhow!("无法读取鼠标位置"))
-                        .and_then(|hwnd| bound_window.bind_candidate(hwnd));
-                    match result {
-                        Ok(snapshot) => {
-                            let _ = bind_commands.send(AppCommand::Stop);
-                            let title = snapshot.target().title();
-                            *status.write() = if title.is_empty() {
-                                format!("已绑定窗口 {:#x}", snapshot.target().hwnd())
-                            } else {
-                                format!("已绑定: {title}")
-                            };
+                while let Ok(action) = action_rx.recv() {
+                    action.dispatch(&command_sender, |candidate| {
+                        let result = candidate
+                            .ok_or_else(|| anyhow!("无法读取鼠标位置"))
+                            .and_then(|hwnd| binding_worker_window.bind_candidate(hwnd));
+                        match result {
+                            Ok(snapshot) => {
+                                let title = snapshot.target().title();
+                                *status.write() = if title.is_empty() {
+                                    format!("已绑定窗口 {:#x}", snapshot.target().hwnd())
+                                } else {
+                                    format!("已绑定: {title}")
+                                };
+                                true
+                            }
+                            Err(error) => {
+                                *status.write() = format!("未更改绑定窗口: {error}");
+                                false
+                            }
                         }
-                        Err(error) => {
-                            *status.write() = format!("未更改绑定窗口: {error}");
-                        }
-                    }
+                    });
                 }
             })?;
 
@@ -187,9 +307,9 @@ impl GlobalHooks {
             .spawn(move || {
                 HOOK_STATE.with(|state| {
                     *state.borrow_mut() = Some(HookState {
-                        commands: command_sender,
                         profiles: profile_handle,
-                        bindings: binding_tx,
+                        bound_window,
+                        actions: action_tx,
                         input: KeyboardState::default(),
                         right_drag: None,
                     });
@@ -304,6 +424,7 @@ struct InstalledHooks {
 impl Drop for InstalledHooks {
     fn drop(&mut self) {
         KEYBOARD_AVAILABLE.store(false, Ordering::Release);
+        crate::resident::settings_changed();
         MOUSE_AVAILABLE.store(false, Ordering::Release);
         NATIVE_CONFIG_HOTKEY.store(false, Ordering::Release);
         unsafe {
@@ -362,6 +483,12 @@ fn install_hooks() -> InstalledHooks {
         }
     };
     KEYBOARD_AVAILABLE.store(keyboard.is_some(), Ordering::Release);
+    crate::resident::settings_changed();
+    crate::alt_diagnostics::record(if keyboard.is_some() {
+        "hook=installed"
+    } else {
+        "hook=unavailable"
+    });
     MOUSE_AVAILABLE.store(mouse.is_some(), Ordering::Release);
     NATIVE_CONFIG_HOTKEY.store(profile_registered, Ordering::Release);
     InstalledHooks {
@@ -407,41 +534,56 @@ impl HookState {
         let is_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
         let injected = event.flags.0 & LLKHF_INJECTED.0 != 0;
         if injected {
+            if key == VK_LEFT_ALT && !is_down {
+                crate::alt_diagnostics::record("release=injected_ignored");
+            }
             if is_down {
+                crate::rapid_fire::injected_down(key);
                 self.input.cancel_alt();
             }
             return false;
         }
 
         if !is_down {
-            let swallowed = self.input.release(key);
-            if matches!(key, VK_LEFT_CTRL | VK_RIGHT_CTRL) {
-                let other_ctrl = if key == VK_LEFT_CTRL {
-                    VK_RIGHT_CTRL
-                } else {
-                    VK_LEFT_CTRL
-                };
-                if !key_is_down(other_ctrl) {
-                    self.right_drag = None;
-                }
+            let combo = self.input.combo_release(key);
+            if let Some(capture) = combo {
+                crate::rapid_fire::capture_combo_up(key, capture);
+            } else {
+                crate::rapid_fire::observe(key, false);
             }
+            let shortcut = self.input.repeat_shortcut_up(key);
+            let swallowed = self.input.release(key);
             if key == VK_LEFT_ALT {
                 let foreground = foreground_window();
-                let solo = self.input.alt_up(foreground);
-                if solo && !recording_in(foreground) {
-                    let _ = self.commands.send(AppCommand::ToggleRunning);
+                let decision = self.input.alt_up(Foreground::at(foreground));
+                match decision {
+                    Ok(()) if recording_in(foreground) => {
+                        crate::alt_diagnostics::record(AltSkip::Recording.trace())
+                    }
+                    Ok(()) => {
+                        if self.actions.send(HookAction::Toggle).is_err() {
+                            crate::alt_diagnostics::record("release=queue_unavailable");
+                        }
+                    }
+                    Err(reason) => crate::alt_diagnostics::record(reason.trace()),
                 }
             }
-            return swallowed;
+            return swallowed || shortcut || combo.is_some();
         }
 
-        if !self.input.pressed.contains(&key) {
+        let first_press = !self.input.pressed.contains(&key);
+        if first_press {
             self.input.pressed.push(key);
         }
         if key != VK_LEFT_ALT {
             self.input.cancel_alt();
         }
 
+        // Keep repeats of a captured physical key paired with its original
+        // down, even if the foreground or enabled profile has since changed.
+        if self.input.combo_held.iter().any(|(held, _)| *held == key) {
+            return true;
+        }
         let needs_foreground =
             !self.input.suppressed.is_empty() || matches!(normalized, VK_ALT | VK_SPACE | VK_Z);
         let foreground = if needs_foreground {
@@ -449,8 +591,51 @@ impl HookState {
         } else {
             0
         };
+        if self.input.repeat_shortcut_down(
+            key,
+            key == VK_Z && first_press && !key_is_down(key),
+            || {
+                !recording_in(foreground)
+                    && ctrl_is_down()
+                    && !alt_is_down(event)
+                    && (key_is_down(0xA0) || key_is_down(0xA1))
+                    && !key_is_down(0x5B)
+                    && !key_is_down(0x5C)
+            },
+            || {
+                crate::resident::toggle_master();
+            },
+        ) {
+            return true;
+        }
+        if first_press && crate::resident::master_enabled() {
+            if let Some(capture) = crate::rapid_fire::capture_combo_down(
+                key,
+                || {
+                    if needs_foreground {
+                        foreground
+                    } else {
+                        foreground_window()
+                    }
+                },
+                || {
+                    !key_is_down(key)
+                        && !ctrl_is_down()
+                        && !alt_is_down(event)
+                        && !other_shortcut_modifier_down()
+                },
+            ) {
+                self.input.combo_held.push((key, capture));
+                return true;
+            }
+        }
+        crate::rapid_fire::observe(key, true);
         if recording_in(foreground) {
-            self.input.cancel_alt();
+            if key == VK_LEFT_ALT {
+                self.input.alt = Some(Err(AltSkip::Recording));
+            } else {
+                self.input.cancel_alt();
+            }
             return false;
         }
         if self.input.repeat_is_suppressed(key, foreground, event.time) {
@@ -462,12 +647,14 @@ impl HookState {
             // event. Read the current physical state instead of trusting that
             // we saw every prior key-up (e.g. across a desktop transition).
             let first_press = !key_is_down(key);
-            let other_input_down = first_press
-                && self
-                    .input
-                    .other_input_down(key, false, false, true, key_is_down);
-            self.input
-                .alt_down(first_press, other_input_down, foreground);
+            if first_press {
+                crate::alt_diagnostics::record("press=received");
+                let other_input_down =
+                    self.input
+                        .other_input_down(key, false, false, true, key_is_down);
+                self.input
+                    .alt_down(true, other_input_down, Foreground::at(foreground));
+            }
             return false;
         }
 
@@ -484,7 +671,7 @@ impl HookState {
                 let candidate = unsafe { GetCursorPos(&mut point) }
                     .ok()
                     .map(|()| window_at_point(point));
-                self.bindings.try_send(candidate).is_ok()
+                self.actions.send(HookAction::Bind(candidate)).is_ok()
             } else if normalized == VK_Z {
                 self.profiles.request_next()
             } else {
@@ -496,8 +683,28 @@ impl HookState {
                     foreground,
                     timestamp: event.time,
                 });
+                return true;
             }
-            return handled;
+        }
+        // Windows consumes a registered profile shortcut after this hook.
+        let native_profile_shortcut = normalized == VK_Z
+            && NATIVE_CONFIG_HOTKEY.load(Ordering::Acquire)
+            && ctrl_is_down()
+            && !alt_is_down(event)
+            && !other_shortcut_modifier_down();
+        if !is_modifier(key) && !native_profile_shortcut {
+            self.bound_window.observe_physical_down(key, || {
+                // The callback runs before Windows applies this event. An
+                // already-down key here is an OS repeat, not a new press.
+                if key_is_down(key) {
+                    return 0;
+                }
+                if needs_foreground {
+                    foreground
+                } else {
+                    foreground_window()
+                }
+            });
         }
         false
     }
@@ -517,6 +724,10 @@ fn key_is_down(key: u16) -> bool {
 
 fn ctrl_is_down() -> bool {
     key_is_down(VK_LEFT_CTRL) || key_is_down(VK_RIGHT_CTRL)
+}
+
+fn other_shortcut_modifier_down() -> bool {
+    [0xA0, 0xA1, 0x5B, 0x5C].into_iter().any(key_is_down)
 }
 
 fn alt_is_down(event: &KBDLLHOOKSTRUCT) -> bool {
@@ -553,22 +764,28 @@ unsafe extern "system" fn mouse_proc(code: i32, w_param: WPARAM, l_param: LPARAM
             ) {
                 state.input.cancel_alt();
             }
-            match message {
-                WM_RBUTTONDOWN => {
-                    state.right_drag = ctrl_is_down().then_some(event.pt);
-                }
-                WM_RBUTTONUP => {
-                    if let Some(start) = state.right_drag.take() {
-                        if ctrl_is_down() && is_binding_drag(start, event.pt) {
-                            let _ = state.bindings.try_send(Some(window_at_point(event.pt)));
-                        }
-                    }
-                }
-                _ => {}
+            if let Some(point) = right_drag_release(&mut state.right_drag, message, event.pt) {
+                let _ = state
+                    .actions
+                    .send(HookAction::Bind(Some(window_at_point(point))));
             }
         });
     }
     CallNextHookEx(None, code, w_param, l_param)
+}
+
+fn right_drag_release(start: &mut Option<POINT>, message: u32, point: POINT) -> Option<POINT> {
+    match message {
+        WM_RBUTTONDOWN => {
+            *start = Some(point);
+            None
+        }
+        WM_RBUTTONUP => start
+            .take()
+            .filter(|&start| is_binding_drag(start, point))
+            .map(|_| point),
+        _ => None,
+    }
 }
 
 fn is_binding_drag(start: POINT, end: POINT) -> bool {
@@ -612,38 +829,86 @@ mod tests {
         assert_eq!(physical_vk(&keyboard_event(0x12, 0x38, true)), 0xA5);
     }
 
+    fn focus(hwnd: isize, pid: u32) -> Foreground {
+        Foreground { hwnd, pid }
+    }
+
     #[test]
-    fn solo_alt_fires_once_and_requires_same_foreground_window() {
+    fn solo_alt_fires_once_across_windows_of_one_app_but_not_between_apps() {
         let mut input = KeyboardState::default();
-        assert!(!input.alt_up(1));
-        input.alt_down(true, false, 1);
-        input.alt_down(false, false, 1);
-        assert!(input.alt_up(1));
-        assert!(!input.alt_up(1));
-        input.alt_down(true, false, 1);
-        assert!(!input.alt_up(2));
+        let main = focus(101, 12);
+        let popup = focus(202, 12);
+        let other = focus(303, 13);
+        assert_eq!(input.alt_up(main), Err(AltSkip::MissingDown));
+        input.alt_down(true, false, main);
+        input.alt_down(false, false, main);
+        assert_eq!(input.alt_up(popup), Ok(()));
+        assert_eq!(input.alt_up(popup), Err(AltSkip::MissingDown));
+        input.alt_down(true, false, main);
+        assert_eq!(input.alt_up(other), Err(AltSkip::ForegroundChanged));
+        input.alt_down(true, false, main);
+        assert_eq!(input.alt_up(focus(0, 0)), Err(AltSkip::NoForeground));
+        input.alt_down(true, false, focus(0, 0));
+        assert_eq!(input.alt_up(main), Err(AltSkip::NoForeground));
+        input.alt_down(true, false, focus(101, 0));
+        assert_eq!(input.alt_up(focus(202, 0)), Err(AltSkip::ForegroundChanged));
+        input.alt_down(true, false, focus(101, 0));
+        assert_eq!(input.alt_up(main), Ok(()));
     }
 
     #[test]
     fn a_new_physical_press_replaces_state_from_a_missing_release() {
         let mut input = KeyboardState::default();
-        input.alt_down(true, true, 1);
-        input.alt_down(true, false, 2);
-        assert!(input.alt_up(2));
-        input.alt_down(true, false, 2);
-        input.alt_down(true, true, 2);
-        assert!(!input.alt_up(2));
+        let main = focus(101, 12);
+        let other = focus(303, 13);
+        input.alt_down(true, true, main);
+        input.alt_down(true, false, other);
+        assert_eq!(input.alt_up(other), Ok(()));
+        input.alt_down(true, false, other);
+        input.alt_down(true, true, other);
+        assert_eq!(input.alt_up(other), Err(AltSkip::Chord));
     }
 
     #[test]
     fn combinations_and_repeats_do_not_turn_into_solo_alt() {
         let mut input = KeyboardState::default();
-        input.alt_down(true, false, 1);
+        let main = focus(101, 12);
+        input.alt_down(true, false, main);
         input.cancel_alt();
-        input.alt_down(false, false, 1);
-        assert!(!input.alt_up(1));
-        input.alt_down(true, true, 1);
-        assert!(!input.alt_up(1));
+        input.alt_down(false, false, main);
+        assert_eq!(input.alt_up(focus(202, 12)), Err(AltSkip::Chord));
+        input.alt_down(true, true, main);
+        assert_eq!(input.alt_up(main), Err(AltSkip::Chord));
+    }
+
+    #[test]
+    fn alt_after_a_slow_binding_reaches_engine_after_the_binding_change() {
+        use std::time::Duration;
+        let (actions, incoming) = mpsc::channel::<HookAction>();
+        let (engine, received) = mpsc::channel();
+        let (started, wait_started) = mpsc::channel();
+        let (proceed, wait_proceed) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            for action in incoming {
+                action.dispatch(&engine, |candidate| {
+                    assert_eq!(candidate, Some(42));
+                    started.send(()).unwrap();
+                    wait_proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+                    true
+                });
+            }
+        });
+        actions.send(HookAction::Bind(Some(42))).unwrap();
+        wait_started.recv_timeout(Duration::from_secs(3)).unwrap();
+        actions.send(HookAction::Toggle).unwrap();
+        assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
+        proceed.send(()).unwrap();
+        drop(actions);
+        worker.join().unwrap();
+        assert_eq!(
+            received.into_iter().collect::<Vec<_>>(),
+            [AppCommand::BindingChanged, AppCommand::ToggleRunning]
+        );
     }
 
     #[test]
@@ -674,7 +939,56 @@ mod tests {
             timestamp: 30,
         });
         assert!(!input.repeat_is_suppressed(VK_Z, 1, 30 + MAX_REPEAT_GAP_MS));
-        assert!(!input.release(VK_Z));
+        assert!(!input.release(0x58));
+    }
+
+    #[test]
+    fn ctrl_shift_z_toggles_once_per_hold_and_yields_to_recording() {
+        let mut input = KeyboardState::default();
+        let mut toggles = 0;
+        let mut toggle = || toggles += 1;
+
+        // An armed recording owns this chord.
+        assert!(!input.repeat_shortcut_down(VK_Z, true, || false, &mut toggle));
+        assert!(!input.repeat_shortcut_up(VK_Z));
+
+        assert!(input.repeat_shortcut_down(VK_Z, true, || true, &mut toggle));
+        assert!(input.repeat_shortcut_down(VK_Z, false, || false, &mut toggle));
+        assert!(!input.repeat_shortcut_down(0x58, true, || true, &mut toggle));
+        assert!(!input.repeat_shortcut_up(0x58));
+        assert!(input.repeat_shortcut_up(VK_Z));
+        assert!(!input.repeat_shortcut_up(VK_Z));
+        assert!(input.repeat_shortcut_down(VK_Z, true, || true, &mut toggle));
+        assert_eq!(toggles, 2);
+    }
+
+    #[test]
+    fn mouse_only_right_drag_selects_release_point_without_turning_clicks_into_bindings() {
+        let mut start = None;
+        let origin = POINT { x: -200, y: 10 };
+        let near = POINT { x: -193, y: 10 };
+        let destination = POINT { x: -192, y: 10 };
+        assert_eq!(
+            right_drag_release(&mut start, WM_RBUTTONUP, destination),
+            None
+        );
+
+        assert_eq!(right_drag_release(&mut start, WM_RBUTTONDOWN, origin), None);
+        assert_eq!(right_drag_release(&mut start, WM_RBUTTONUP, near), None);
+
+        assert_eq!(right_drag_release(&mut start, WM_RBUTTONDOWN, origin), None);
+        assert_eq!(
+            right_drag_release(&mut start, WM_MOUSEMOVE, destination),
+            None
+        );
+        assert_eq!(
+            right_drag_release(&mut start, WM_RBUTTONUP, destination),
+            Some(destination)
+        );
+        assert_eq!(
+            right_drag_release(&mut start, WM_RBUTTONUP, destination),
+            None
+        );
     }
 
     #[test]

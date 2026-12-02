@@ -1,8 +1,9 @@
 use crate::config::{
-    AppPreferences, Config, KEY_SLOT_COUNT, MAX_DELAY_MS, MIN_DELAY_MS, MIN_WINDOW_HEIGHT,
-    MIN_WINDOW_WIDTH,
+    supported_combo_key, AppPreferences, Config, KEY_SLOT_COUNT, MAX_COMBO_KEYS, MAX_DELAY_MS,
+    MIN_DELAY_MS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
 use crate::hook::GlobalHooks;
+use crate::icon::IconStatus;
 use crate::key_capture::WindowKeyCapture;
 use crate::profiles::ProfileHandle;
 use crate::single_instance::SingleInstance;
@@ -13,6 +14,7 @@ use crate::AppCommand;
 use eframe::egui;
 use parking_lot::RwLock;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -26,13 +28,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
+#[cfg(test)]
+mod layout_tests;
+
 const AUTOSAVE_INTERVAL: Duration = Duration::from_millis(750);
 const TASKBAR_ICON_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const TRAY_ICON_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const TRAY_NOTIFY_ID_SEARCH_LIMIT: u32 = 16;
 
-const KEY_ROW_HEIGHT: f32 = 22.0;
-const KEY_ROW_GAP: f32 = 2.0;
+const KEY_ROW_GAP: f32 = 2.5;
 const CHINESE_FONT_CANDIDATES: &[&str] = &[
     r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
     r"C:\Windows\Fonts\MiSans-Normal.ttf",
@@ -42,41 +46,174 @@ const CHINESE_FONT_CANDIDATES: &[&str] = &[
     r"C:\Windows\Fonts\simsun.ttc",
 ];
 
-// Palette translated from screen-watch-ocr-tauri's compact workbench UI.
-const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(35, 106, 165);
-const ACCENT_BLUE_DARK: egui::Color32 = egui::Color32::from_rgb(29, 95, 153);
-const ACCENT_BLUE_SOFT: egui::Color32 = egui::Color32::from_rgb(214, 232, 248);
-const APP_BG: egui::Color32 = egui::Color32::from_rgb(238, 241, 245);
-const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(248, 249, 251);
-const CARD_BG: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
-const CONTROL_BG: egui::Color32 = egui::Color32::from_rgb(243, 245, 248);
-const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(238, 241, 245);
-const BORDER: egui::Color32 = egui::Color32::from_rgb(200, 206, 216);
-const BORDER_STRONG: egui::Color32 = egui::Color32::from_rgb(185, 192, 202);
-const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(20, 23, 31);
-const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(91, 101, 116);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(141, 150, 165);
-const START_GREEN: egui::Color32 = egui::Color32::from_rgb(60, 146, 87);
-const START_GREEN_DARK: egui::Color32 = egui::Color32::from_rgb(42, 118, 71);
-const STOP_RED: egui::Color32 = egui::Color32::from_rgb(173, 73, 56);
-const STOP_RED_DARK: egui::Color32 = egui::Color32::from_rgb(138, 58, 45);
-const STOP_RED_SOFT: egui::Color32 = egui::Color32::from_rgb(249, 232, 228);
-const WARNING_ORANGE: egui::Color32 = egui::Color32::from_rgb(191, 98, 32);
+const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(24, 99, 169);
+const ACCENT_BLUE_DARK: egui::Color32 = egui::Color32::from_rgb(17, 75, 135);
+const ACCENT_BLUE_SOFT: egui::Color32 = egui::Color32::from_rgb(225, 241, 255);
+const APP_BG: egui::Color32 = egui::Color32::WHITE;
+const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(246, 251, 255);
+const CARD_BG: egui::Color32 = egui::Color32::WHITE;
+const CONTROL_BG: egui::Color32 = egui::Color32::from_rgb(242, 249, 255);
+const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(235, 246, 255);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(199, 222, 240);
+const CONTROL_EDGE: egui::Color32 = egui::Color32::from_rgb(104, 139, 171);
+const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(24, 52, 79);
+const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(60, 91, 119);
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(84, 111, 134);
+const MINT: egui::Color32 = egui::Color32::from_rgb(20, 109, 95);
+const MINT_SOFT: egui::Color32 = egui::Color32::from_rgb(222, 246, 238);
+const IRIS: egui::Color32 = egui::Color32::from_rgb(103, 82, 160);
+const STOP_RED: egui::Color32 = egui::Color32::from_rgb(162, 58, 64);
+const WARNING_ORANGE: egui::Color32 = egui::Color32::from_rgb(138, 75, 16);
 
-fn key_table_widths(available: f32, compact: bool) -> [f32; 6] {
-    let (number, key, enabled, status, gap, min_delay) = if compact {
-        (20.0, 68.0, 26.0, 26.0, 5.0, 58.0)
-    } else {
-        (36.0, 132.0, 54.0, 48.0, 12.0, 76.0)
-    };
-    let delay = ((available - number - key - enabled - status - 5.0 * gap - 2.0) / 2.0)
-        .floor()
-        .max(min_delay);
-    [number, key, delay, delay, enabled, status]
+// Keep one vertical list. Only the surrounding controls and row spacing adapt.
+fn key_table_widths(available: f32) -> ([f32; 8], f32) {
+    let gap = 8.0;
+    let usable = available - gap * 7.0 - 3.0;
+    let shares = [0.05, 0.16, 0.17, 0.15, 0.15, 0.115, 0.105, 0.10];
+    (shares.map(|share| (usable * share).floor()), gap)
 }
 
-fn create_window_icon(is_running: bool) -> egui::IconData {
-    let rgba = crate::icon::render_icon_rgba_unbadged(is_running);
+const NAMED_COMBO_KEYS: &[(&str, u16)] = &[
+    ("BACKSPACE", 0x08),
+    ("TAB", 0x09),
+    ("ENTER", 0x0D),
+    ("ESC", 0x1B),
+    ("SPACE", 0x20),
+    ("PAGEUP", 0x21),
+    ("PAGEDOWN", 0x22),
+    ("END", 0x23),
+    ("HOME", 0x24),
+    ("LEFT", 0x25),
+    ("UP", 0x26),
+    ("RIGHT", 0x27),
+    ("DOWN", 0x28),
+    ("INSERT", 0x2D),
+    ("DELETE", 0x2E),
+    ("NUMMUL", 0x6A),
+    ("NUMADD", 0x6B),
+    ("NUMSUB", 0x6D),
+    ("NUMDOT", 0x6E),
+    ("NUMDIV", 0x6F),
+];
+
+fn combo_key_token(vk: u16) -> String {
+    if matches!(vk, 0x30..=0x39 | 0x41..=0x5A) {
+        char::from(vk as u8).to_string()
+    } else if (0x60..=0x69).contains(&vk) {
+        format!("NUM{}", vk - 0x60)
+    } else if (0x70..=0x87).contains(&vk) {
+        format!("F{}", vk - 0x70 + 1)
+    } else if let Some((name, _)) = NAMED_COMBO_KEYS.iter().find(|(_, code)| *code == vk) {
+        (*name).to_owned()
+    } else {
+        format!("VK{vk:02X}")
+    }
+}
+
+fn parse_combo_key(token: &str) -> Option<u16> {
+    let token = token.to_ascii_uppercase();
+    if let [key] = *token.as_bytes() {
+        return key.is_ascii_alphanumeric().then_some(u16::from(key));
+    }
+    if let Some((_, vk)) = NAMED_COMBO_KEYS.iter().find(|(name, _)| *name == token) {
+        return Some(*vk);
+    }
+    if let Some(key) = token
+        .strip_prefix("NUM")
+        .and_then(|n| n.parse::<u16>().ok())
+    {
+        return (key <= 9).then(|| 0x60 + key);
+    }
+    if let Some(key) = token.strip_prefix('F').and_then(|n| n.parse::<u16>().ok()) {
+        return (1..=24).contains(&key).then(|| 0x70 + key - 1);
+    }
+    token
+        .strip_prefix("VK")
+        .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+        .filter(|vk| supported_combo_key(*vk))
+}
+
+fn parse_combo_prefix(value: &str, trigger: u16) -> Result<Vec<u16>, String> {
+    let mut prefix = Vec::new();
+    for token in value
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | '、' | '+'))
+        .filter(|part| !part.is_empty())
+    {
+        let Some(vk) = parse_combo_key(token) else {
+            return Err(format!("不支持的按键「{token}」"));
+        };
+        if vk == trigger {
+            return Err("前置键不能与主键相同".to_owned());
+        }
+        if prefix.contains(&vk) {
+            return Err(format!("重复的按键「{token}」"));
+        }
+        if prefix.len() == MAX_COMBO_KEYS {
+            return Err(format!("最多可设置 {MAX_COMBO_KEYS} 个前置键"));
+        }
+        prefix.push(vk);
+    }
+    Ok(prefix)
+}
+
+fn combo_sequence(prefix: &[u16], trigger: u16) -> String {
+    prefix
+        .iter()
+        .copied()
+        .chain(Some(trigger))
+        .map(combo_key_token)
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+struct ComboEdit {
+    row: usize,
+    trigger: u16,
+    value: String,
+    min_intervals_ms: BTreeMap<u16, u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsPane {
+    Run,
+    Target,
+    Profile,
+}
+
+impl SettingsPane {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Run => "运行设置",
+            Self::Target => "发送目标",
+            Self::Profile => "配置档",
+        }
+    }
+}
+
+fn settings_popup_id() -> egui::Id {
+    egui::Id::new("settings_detail")
+}
+
+fn settings_trigger(ui: &mut egui::Ui, pane: SettingsPane) {
+    let id = settings_popup_id();
+    let selected = ui
+        .ctx()
+        .data(|data| data.get_temp::<(SettingsPane, egui::Rect)>(id))
+        .is_some_and(|(open, _)| open == pane);
+    let response = ui.add(egui::Button::new(pane.name()).selected(selected));
+    if response.clicked() {
+        ui.ctx().data_mut(|data| {
+            if selected {
+                data.remove::<(SettingsPane, egui::Rect)>(id);
+            } else {
+                data.insert_temp(id, (pane, response.rect));
+            }
+        });
+    }
+}
+
+fn create_window_icon(status: IconStatus) -> egui::IconData {
+    let rgba = crate::icon::render_icon_rgba_unbadged(status);
     egui::IconData {
         width: crate::icon::ICON_SIZE as u32,
         height: crate::icon::ICON_SIZE as u32,
@@ -111,124 +248,203 @@ fn install_chinese_font_fallback(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Configure a clean light visual theme for the desktop tool.
+/// Native widget states are shared by buttons, number fields, text edits and popups.
 fn setup_visuals(ctx: &egui::Context) {
+    // A system theme change must not swap our controls back to the OS dark palette.
+    ctx.set_theme(egui::Theme::Light);
     let mut visuals = egui::Visuals::light();
-
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-
-    visuals.widgets.noninteractive.bg_fill = PANEL_BG;
-    visuals.widgets.noninteractive.weak_bg_fill = PANEL_BG;
-    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_SECONDARY);
-
-    visuals.widgets.inactive.bg_fill = CARD_BG;
-    visuals.widgets.inactive.weak_bg_fill = CONTROL_BG;
-    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.rounding = egui::Rounding::same(3.0);
-
-    visuals.widgets.hovered.bg_fill = ACCENT_BLUE_SOFT;
-    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(231, 239, 248);
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, ACCENT_BLUE);
-    visuals.widgets.hovered.rounding = egui::Rounding::same(3.0);
-
-    visuals.widgets.active.bg_fill = ACCENT_BLUE;
-    visuals.widgets.active.weak_bg_fill = ACCENT_BLUE;
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, CARD_BG);
-    visuals.widgets.active.rounding = egui::Rounding::same(3.0);
-
-    visuals.selection.bg_fill = ACCENT_BLUE;
-    visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT_BLUE);
-
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+    for (state, fill, edge, ink, weight) in [
+        (
+            &mut visuals.widgets.inactive,
+            CONTROL_BG,
+            CONTROL_EDGE,
+            TEXT_PRIMARY,
+            1.0,
+        ),
+        (
+            &mut visuals.widgets.hovered,
+            ACCENT_BLUE_SOFT,
+            ACCENT_BLUE,
+            ACCENT_BLUE_DARK,
+            1.5,
+        ),
+        (
+            &mut visuals.widgets.active,
+            egui::Color32::from_rgb(204, 232, 255),
+            ACCENT_BLUE,
+            ACCENT_BLUE_DARK,
+            2.0,
+        ),
+        (
+            &mut visuals.widgets.open,
+            ACCENT_BLUE_SOFT,
+            ACCENT_BLUE,
+            ACCENT_BLUE_DARK,
+            1.5,
+        ),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = egui::Stroke::new(weight, edge);
+        state.fg_stroke = egui::Stroke::new(1.5, ink);
+        state.rounding = egui::Rounding::same(6.0);
+        state.expansion = 0.0;
+    }
+    visuals.selection.bg_fill = ACCENT_BLUE_SOFT;
+    visuals.selection.stroke = egui::Stroke::new(1.5, ACCENT_BLUE);
     visuals.panel_fill = APP_BG;
     visuals.window_fill = CARD_BG;
-    visuals.faint_bg_color = CONTROL_BG;
+    visuals.window_stroke = egui::Stroke::new(1.0, BORDER);
+    visuals.window_rounding = egui::Rounding::same(10.0);
+    visuals.menu_rounding = egui::Rounding::same(7.0);
+    visuals.faint_bg_color = PANEL_BG;
     visuals.extreme_bg_color = CARD_BG;
-
     ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(12.0, 5.0);
-    style.spacing.interact_size = egui::vec2(42.0, 28.0);
-    ctx.set_style(style);
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        style.spacing.button_padding = egui::vec2(9.0, 3.0);
+        style.spacing.interact_size = egui::vec2(36.0, 25.0);
+    });
 }
 
 fn settings_panel_frame() -> egui::Frame {
     egui::Frame::none()
-        .fill(CARD_BG)
-        .stroke(egui::Stroke::new(
-            1.0,
-            egui::Color32::from_rgb(216, 221, 229),
-        ))
-        .rounding(egui::Rounding::same(3.0))
-        .inner_margin(egui::Margin::symmetric(10.0, 9.0))
+        .fill(PANEL_BG)
+        .stroke(egui::Stroke::new(1.0, BORDER))
+        .rounding(egui::Rounding::same(10.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 4.0))
 }
 
-fn subtle_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text).color(TEXT_PRIMARY))
-        .min_size(egui::vec2(0.0, 30.0))
-        .rounding(egui::Rounding::same(4.0))
-        .fill(CONTROL_BG)
-        .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+fn subtle_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(text).rounding(egui::Rounding::same(6.0))
 }
 
-fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        egui::RichText::new(text)
-            .strong()
-            .color(egui::Color32::WHITE),
+fn keycap(
+    ui: &mut egui::Ui,
+    width: f32,
+    key: &crate::config::KeyConfig,
+    capturing: bool,
+) -> egui::Response {
+    let text = if capturing {
+        "请按键…"
+    } else {
+        &key.key_name
+    };
+    ui.add_sized(
+        [width, ui.spacing().interact_size.y],
+        |ui: &mut egui::Ui| {
+            let widgets = &mut ui.visuals_mut().widgets;
+            let ink = if capturing {
+                for state in [
+                    &mut widgets.inactive,
+                    &mut widgets.hovered,
+                    &mut widgets.active,
+                ] {
+                    state.weak_bg_fill = ACCENT_BLUE;
+                    state.bg_stroke = egui::Stroke::new(2.0, ACCENT_BLUE_DARK);
+                }
+                CARD_BG
+            } else if key.vk_code != 0 {
+                widgets.inactive.weak_bg_fill = ACCENT_BLUE_SOFT;
+                widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(207, 232, 253);
+                ACCENT_BLUE_DARK
+            } else {
+                TEXT_SECONDARY
+            };
+            ui.add(egui::Button::new(egui::RichText::new(text).size(13.0).color(ink)).truncate())
+        },
     )
-    .min_size(egui::vec2(0.0, 32.0))
-    .rounding(egui::Rounding::same(4.0))
-    .fill(ACCENT_BLUE)
-    .stroke(egui::Stroke::new(1.0, ACCENT_BLUE_DARK))
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .on_hover_text(if capturing {
+        "按下新键录入，Esc 清空；再点一次取消"
+    } else if key.vk_code == 0 {
+        "点此设置按键"
+    } else {
+        text
+    })
 }
 
-fn danger_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text).color(STOP_RED_DARK))
-        .min_size(egui::vec2(0.0, 30.0))
-        .rounding(egui::Rounding::same(4.0))
-        .fill(STOP_RED_SOFT)
-        .stroke(egui::Stroke::new(1.0, STOP_RED_DARK))
+fn mode_check(
+    ui: &mut egui::Ui,
+    width: f32,
+    checked: &mut bool,
+    ink: egui::Color32,
+    tint: egui::Color32,
+) -> egui::Response {
+    ui.add_sized(
+        [width, ui.spacing().interact_size.y],
+        |ui: &mut egui::Ui| {
+            let states = &mut ui.visuals_mut().widgets;
+            for (state, emphasized) in [
+                (&mut states.inactive, false),
+                (&mut states.hovered, true),
+                (&mut states.active, true),
+            ] {
+                state.rounding = egui::Rounding::same(4.0);
+                if *checked {
+                    state.bg_fill = if emphasized { ink } else { tint };
+                    state.bg_stroke.color = ink;
+                    state.fg_stroke =
+                        egui::Stroke::new(2.0, if emphasized { CARD_BG } else { ink });
+                }
+            }
+            ui.checkbox(checked, "")
+        },
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn section_title(ui: &mut egui::Ui, title: &str) {
+fn action_button(ui: &mut egui::Ui, running: bool) -> egui::Response {
+    let (label, base, hover) = if running {
+        ("停止", STOP_RED, egui::Color32::from_rgb(136, 40, 51))
+    } else {
+        ("启动", ACCENT_BLUE, ACCENT_BLUE_DARK)
+    };
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        for (state, fill) in [
+            (&mut widgets.inactive, base),
+            (&mut widgets.hovered, hover),
+            (&mut widgets.active, hover),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_stroke = egui::Stroke::new(1.0, fill);
+        }
+        ui.add(
+            egui::Button::new(egui::RichText::new(label).strong().color(CARD_BG))
+                .min_size(egui::vec2(76.0, ui.spacing().interact_size.y))
+                .rounding(egui::Rounding::same(8.0)),
+        )
+    })
+    .inner
+}
+
+fn section_title(ui: &mut egui::Ui, title: &str, accent: egui::Color32, hint: Option<&str>) {
     ui.horizontal(|ui| {
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(3.0, 16.0)),
-            egui::Rounding::same(2.0),
-            ACCENT_BLUE,
-        );
-        ui.add_space(8.0);
+        let (marker, _) = ui.allocate_exact_size(egui::vec2(3.0, 12.0), egui::Sense::hover());
+        ui.painter().rect_filled(marker, 2.0, accent);
         ui.label(
             egui::RichText::new(title)
                 .size(14.0)
                 .strong()
                 .color(TEXT_PRIMARY),
         );
+        if let Some(hint) = hint {
+            ui.label(egui::RichText::new(hint).size(11.0).color(TEXT_SECONDARY));
+        }
     });
 }
 
-fn status_chip(ui: &mut egui::Ui, text: &str, text_color: egui::Color32, fill: egui::Color32) {
+fn status_chip(ui: &mut egui::Ui, text: &str, ink: egui::Color32, fill: egui::Color32) {
     egui::Frame::none()
         .fill(fill)
-        .stroke(egui::Stroke::new(1.0, BORDER))
-        .rounding(egui::Rounding::same(3.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+        .rounding(egui::Rounding::same(12.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
         .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(text)
-                    .size(12.0)
-                    .strong()
-                    .color(text_color),
-            );
+            ui.label(egui::RichText::new(text).size(12.0).strong().color(ink));
         });
-}
-
-fn soft_section_break(ui: &mut egui::Ui) {
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(7.0);
 }
 
 struct ActivationWake {
@@ -261,6 +477,9 @@ impl ActivationWake {
 }
 
 fn show_main_window(context: &egui::Context) {
+    context.data_mut(|data| {
+        data.insert_temp(egui::Id::new("main_window_explicitly_shown"), true);
+    });
     crate::window::restore_own_main_window();
     context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -281,7 +500,7 @@ struct TrayIconStateSync {
     hwnd: isize,
     notify_id: Option<u32>,
     hicon: Option<isize>,
-    last_state: Option<(bool, String)>,
+    last_state: Option<(IconStatus, String)>,
     last_refresh: Instant,
 }
 
@@ -296,15 +515,31 @@ impl TrayIconStateSync {
         }
     }
 
-    fn refresh(&mut self, is_running: bool, config_name: &str) {
-        let state = (is_running, config_name.to_owned());
-        let state_changed = self.last_state.as_ref() != Some(&state);
+    fn state_changed(&self, status: IconStatus, config_name: &str) -> bool {
+        self.last_state
+            .as_ref()
+            .is_none_or(|(last_status, last_name)| {
+                *last_status != status || last_name != config_name
+            })
+    }
+
+    fn refresh(&mut self, status: IconStatus, config_name: &str) {
+        self.refresh_with(status, config_name, update_shell_tray_icon);
+    }
+
+    fn refresh_with(
+        &mut self,
+        status: IconStatus,
+        config_name: &str,
+        publish: impl FnOnce(isize, Option<u32>, isize, &str) -> Option<u32>,
+    ) {
+        let state_changed = self.state_changed(status, config_name);
         if !state_changed && self.last_refresh.elapsed() < TRAY_ICON_SYNC_INTERVAL {
             return;
         }
 
         if state_changed || self.hicon.is_none() {
-            let rgba = crate::icon::render_icon_rgba(is_running, config_name);
+            let rgba = crate::icon::render_icon_rgba(status, config_name);
             let Some(hicon) =
                 crate::taskbar::create_hicon_from_rgba(crate::icon::ICON_SIZE as u32, &rgba)
             else {
@@ -320,14 +555,54 @@ impl TrayIconStateSync {
         let Some(hicon) = self.hicon else {
             return;
         };
-        let status = if is_running { "运行中" } else { "已停止" };
-        let tooltip = format!("{} - {config_name} - {status}", crate::obfstr!("调度器"));
-        if let Some(id) = update_shell_tray_icon(self.hwnd, self.notify_id, hicon, &tooltip) {
+        let automatic = if status.running {
+            "自动运行中"
+        } else {
+            "自动已停止"
+        };
+        let tooltip = format!("{} - {config_name} - {automatic}", crate::obfstr!("调度器"));
+        if let Some(id) = publish(self.hwnd, self.notify_id, hicon, &tooltip) {
             self.notify_id = Some(id);
         }
-        self.last_state = Some(state);
+        self.last_state = Some((status, config_name.to_owned()));
         self.last_refresh = Instant::now();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn background_tray_refresh_notices_repeat_palette_changes_without_a_frame() {
+    let mut sync = TrayIconStateSync::new(42);
+    let enabled = IconStatus {
+        running: true,
+        repeat_enabled: true,
+    };
+    let disabled = IconStatus {
+        repeat_enabled: false,
+        ..enabled
+    };
+    let publish = |hwnd, cached_id, hicon, tooltip: &str| {
+        assert_eq!(hwnd, 42);
+        assert_eq!(cached_id, None);
+        assert_ne!(hicon, 0);
+        assert!(tooltip.contains("config12"));
+        assert!(tooltip.contains("自动运行中"));
+        Some(7)
+    };
+    sync.refresh_with(enabled, "config12", publish);
+    let enabled_icon = sync.hicon.unwrap();
+    sync.refresh_with(enabled, "config12", |_, _, _, _| {
+        panic!("unchanged status should use the refresh interval")
+    });
+    sync.refresh_with(disabled, "config12", |hwnd, cached_id, hicon, tooltip| {
+        assert_eq!(hwnd, 42);
+        assert_eq!(cached_id, Some(7));
+        assert_ne!(hicon, enabled_icon);
+        assert!(tooltip.contains("config12"));
+        assert!(tooltip.contains("自动运行中"));
+        Some(7)
+    });
+    assert_eq!(sync.last_state, Some((disabled, "config12".into())));
 }
 
 impl Drop for TrayIconStateSync {
@@ -393,6 +668,7 @@ impl TrayExitWatcher {
             .is_some_and(|worker| !worker.is_finished())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         egui_ctx: egui::Context,
         exit_requested: Arc<AtomicBool>,
@@ -416,6 +692,7 @@ impl TrayExitWatcher {
                 use tray_icon::TrayIconEvent;
 
                 let mut tray_icon_sync = tray_window.map(TrayIconStateSync::new);
+                let mut last_repeat_enabled = crate::resident::master_enabled();
                 let mut last_autostart_state = None;
                 let mut autostart_job: Option<JoinHandle<()>> = None;
                 while !worker_stop.load(Ordering::Acquire) {
@@ -441,12 +718,20 @@ impl TrayExitWatcher {
                     }
 
                     if let Some(sync) = &mut tray_icon_sync {
-                        let running = is_running.load(Ordering::Acquire);
+                        let repeat_enabled = crate::resident::master_enabled();
+                        if last_repeat_enabled != repeat_enabled {
+                            last_repeat_enabled = repeat_enabled;
+                            egui_ctx.request_repaint();
+                        }
+                        let icon_status = IconStatus {
+                            running: is_running.load(Ordering::Acquire),
+                            repeat_enabled,
+                        };
                         let name = active_profile
                             .read()
                             .clone()
                             .unwrap_or_else(|| preferences.read().selected_config.clone());
-                        sync.refresh(running, &name);
+                        sync.refresh(icon_status, &name);
                     }
 
                     // Poll tray icon events (double-click to show)
@@ -542,12 +827,13 @@ pub struct AutoKeyApp {
     show_window_selector: bool,
     available_windows: Vec<WindowInfo>,
     key_capture: WindowKeyCapture,
+    combo_edit: Option<ComboEdit>,
     close_save: Option<(bool, Receiver<Result<(), String>>)>,
     close_confirmed: bool,
     placement_checked: bool,
     tray: Option<TrayController>,
-    last_icon_state: Option<(bool, String)>,
-    last_icon_attempt: Option<((bool, String), Instant)>,
+    last_icon_state: Option<(IconStatus, String)>,
+    last_icon_attempt: Option<((IconStatus, String), Instant)>,
     last_autosave: Instant,
     profiles: ProfileHandle,
     profile_revision: u64,
@@ -641,6 +927,7 @@ impl AutoKeyApp {
             show_window_selector: false,
             available_windows: Vec::new(),
             key_capture,
+            combo_edit: None,
             close_save: None,
             close_confirmed: false,
             placement_checked: false,
@@ -666,6 +953,7 @@ impl AutoKeyApp {
         if revision != self.profile_revision {
             self.profile_revision = revision;
             self.profile_name_edit = self.preferences.read().selected_config.clone();
+            self.combo_edit = None;
             self.cancel_capture();
         }
     }
@@ -730,253 +1018,315 @@ impl AutoKeyApp {
     }
 
     fn render_header(&mut self, ctx: &egui::Context) {
+        let short = ctx.screen_rect().height() < 590.0;
         egui::TopBottomPanel::top("header")
-            .exact_height(58.0)
+            .exact_height(if short { 33.0 } else { 43.0 })
             .frame(
                 egui::Frame::none()
                     .fill(HEADER_BG)
-                    .inner_margin(egui::Margin::symmetric(12.0, 10.0)),
+                    .inner_margin(egui::Margin::symmetric(12.0, 3.0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(crate::obfstr!("调度器"))
-                                .size(18.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            egui::RichText::new(crate::obfstr!("Windows 按键调度器"))
-                                .size(11.0)
-                                .color(TEXT_SECONDARY),
-                        );
-                    });
-
-                    let right_size = egui::vec2(ui.available_width(), 36.0);
-                    ui.allocate_ui_with_layout(
-                        right_size,
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let running = self.is_running.load(Ordering::Acquire);
-                            let button = if running {
-                                egui::Button::new(
-                                    egui::RichText::new("停止")
-                                        .strong()
-                                        .color(egui::Color32::WHITE),
-                                )
-                                .min_size(egui::vec2(82.0, 32.0))
-                                .rounding(egui::Rounding::same(4.0))
-                                .fill(STOP_RED)
-                                .stroke(egui::Stroke::new(1.0, STOP_RED_DARK))
-                            } else {
-                                primary_button("启动").min_size(egui::vec2(82.0, 32.0))
-                            };
-                            if ui
-                                .add(button)
-                                .on_hover_text("也可以单独按下左 Alt 切换运行状态")
-                                .clicked()
-                            {
-                                let command = if running {
-                                    AppCommand::Stop
-                                } else {
-                                    AppCommand::Start
-                                };
-                                let _ = self.command_tx.send(command);
-                            }
-                            ui.add_space(8.0);
-                            status_chip(
-                                ui,
-                                if running { "运行中" } else { "已停止" },
-                                if running {
-                                    START_GREEN_DARK
-                                } else {
-                                    TEXT_SECONDARY
-                                },
-                                if running {
-                                    egui::Color32::from_rgb(230, 244, 236)
-                                } else {
-                                    CONTROL_BG
-                                },
-                            );
-                        },
+                ui.horizontal_centered(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(
+                        egui::Vec2::splat(if short { 23.0 } else { 29.0 }),
+                        egui::Sense::hover(),
                     );
+                    let p = ui.painter();
+                    p.rect_filled(mark, 7.0, ACCENT_BLUE);
+                    let face = egui::Rect::from_center_size(mark.center(), egui::vec2(17.0, 12.0));
+                    p.rect_stroke(face, 2.5, egui::Stroke::new(1.4, CARD_BG));
+                    for dx in [-4.5, 0.0, 4.5] {
+                        p.circle_filled(mark.center() + egui::vec2(dx, -2.0), 1.0, CARD_BG);
+                    }
+                    p.line_segment(
+                        [
+                            mark.center() + egui::vec2(-4.0, 2.4),
+                            mark.center() + egui::vec2(4.0, 2.4),
+                        ],
+                        egui::Stroke::new(1.3, CARD_BG),
+                    );
+                    ui.label(
+                        egui::RichText::new(crate::obfstr!("调度器"))
+                            .strong()
+                            .size(if short { 15.0 } else { 18.0 })
+                            .color(TEXT_PRIMARY),
+                    );
+                    if short {
+                        ui.add_space(6.0);
+                        self.settings_strip(ui, true);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let running = self.is_running.load(Ordering::Acquire);
+                        if action_button(ui, running)
+                            .on_hover_text("左 Alt 启停自动调度，不影响手动连发")
+                            .clicked()
+                        {
+                            let _ = self.command_tx.send(if running {
+                                AppCommand::Stop
+                            } else {
+                                AppCommand::Start
+                            });
+                        }
+                    });
                 });
             });
     }
 
-    fn render_settings(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("settings")
-            .resizable(false)
-            .show_separator_line(false)
-            .exact_width(286.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(APP_BG)
-                    .inner_margin(egui::Margin::symmetric(10.0, 0.0)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.add_space(10.0);
-                        settings_panel_frame().show(ui, |ui| {
-                            section_title(ui, "运行设置");
-                            ui.add_space(6.0);
-                            self.render_run_settings(ui);
-
-                            soft_section_break(ui);
-                            section_title(ui, "发送目标");
-                            ui.add_space(6.0);
-                            self.render_target_settings(ui);
-
-                            soft_section_break(ui);
-                            section_title(ui, "配置档");
-                            ui.add_space(6.0);
-                            self.render_profile_settings(ui);
-                        });
-                        ui.add_space(10.0);
-                    });
+    fn settings_strip(&mut self, ui: &mut egui::Ui, short: bool) {
+        settings_trigger(ui, SettingsPane::Run);
+        if !short {
+            ui.label(
+                egui::RichText::new(if self.config.read().independent_loop {
+                    "独立循环"
+                } else {
+                    "顺序循环"
+                })
+                .size(12.0)
+                .color(TEXT_SECONDARY),
+            );
+        }
+        ui.separator();
+        settings_trigger(ui, SettingsPane::Target);
+        if !short {
+            let bound = self.bound_window.snapshot();
+            let title = bound
+                .as_ref()
+                .map(|s| s.target().title())
+                .filter(|s| !s.is_empty());
+            let name = title.as_deref().unwrap_or(if bound.is_some() {
+                "已绑定"
+            } else {
+                "未绑定"
             });
+            ui.add_sized(
+                [100.0, 22.0],
+                egui::Label::new(egui::RichText::new(name).color(if bound.is_some() {
+                    MINT
+                } else {
+                    TEXT_MUTED
+                }))
+                .truncate(),
+            )
+            .on_hover_text(name);
+        }
+        ui.separator();
+        settings_trigger(ui, SettingsPane::Profile);
+        self.profile_selector(ui, if short { 114.0 } else { 134.0 });
+        ui.label(
+            egui::RichText::new("Ctrl+Z 切换，左 Alt 启停")
+                .size(11.0)
+                .color(TEXT_SECONDARY),
+        );
+    }
+
+    fn render_settings(&mut self, ctx: &egui::Context) {
+        let height = ctx.screen_rect().height();
+        if height >= 840.0 {
+            egui::TopBottomPanel::top("full_settings")
+                .frame(
+                    egui::Frame::none()
+                        .fill(APP_BG)
+                        .inner_margin(egui::Margin::symmetric(10.0, 4.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.columns(3, |cols| {
+                        for (column, pane, accent) in [
+                            (0, SettingsPane::Run, ACCENT_BLUE),
+                            (1, SettingsPane::Target, MINT),
+                            (2, SettingsPane::Profile, IRIS),
+                        ] {
+                            settings_panel_frame().show(&mut cols[column], |ui| {
+                                ui.set_width(ui.available_width());
+                                section_title(
+                                    ui,
+                                    pane.name(),
+                                    accent,
+                                    (pane == SettingsPane::Profile)
+                                        .then_some("Ctrl+Z 切换，左 Alt 启停"),
+                                );
+                                match pane {
+                                    SettingsPane::Run => self.render_run_settings(ui),
+                                    SettingsPane::Target => self.render_target_settings(ui),
+                                    SettingsPane::Profile => {
+                                        self.render_profile_settings(ui);
+                                        ui.horizontal(|ui| {
+                                            ui.label("切换配置:");
+                                            self.profile_selector(ui, ui.available_width() - 2.0);
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+            ctx.data_mut(|data| data.remove::<(SettingsPane, egui::Rect)>(settings_popup_id()));
+        } else {
+            if height >= 590.0 {
+                egui::TopBottomPanel::top("settings_strip")
+                    .frame(
+                        egui::Frame::none()
+                            .fill(PANEL_BG)
+                            .inner_margin(egui::Margin::symmetric(12.0, 4.0)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| self.settings_strip(ui, false));
+                    });
+            }
+            self.render_settings_popup(ctx);
+        }
+        self.render_window_selector(ctx);
+    }
+
+    fn render_settings_popup(&mut self, ctx: &egui::Context) {
+        let id = settings_popup_id();
+        let Some((pane, anchor)) = ctx.data(|data| data.get_temp::<(SettingsPane, egui::Rect)>(id))
+        else {
+            return;
+        };
+        let nested = ctx.memory(|m| m.any_popup_open());
+        let mut open = true;
+        let response = egui::Window::new(pane.name())
+            .id(id.with("window"))
+            .open(&mut open)
+            .fixed_pos(anchor.left_bottom() + egui::vec2(0.0, 3.0))
+            .default_width(248.0)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| match pane {
+                SettingsPane::Run => self.render_run_settings(ui),
+                SettingsPane::Target => self.render_target_settings(ui),
+                SettingsPane::Profile => self.render_profile_settings(ui),
+            });
+        let outside = ctx.input(|i| {
+            i.pointer.any_click()
+                && i.pointer.interact_pos().is_some_and(|p| {
+                    !anchor.contains(p)
+                        && response
+                            .as_ref()
+                            .is_some_and(|r| !r.response.rect.contains(p))
+                })
+        });
+        if !open
+            || self.show_window_selector
+            || (!nested
+                && !ctx.memory(|m| m.any_popup_open())
+                && (outside || ctx.input(|i| i.key_pressed(egui::Key::Escape))))
+        {
+            ctx.data_mut(|data| data.remove::<(SettingsPane, egui::Rect)>(id));
+        }
     }
 
     fn render_run_settings(&mut self, ui: &mut egui::Ui) {
         let mut config = self.config.write();
-
-        ui.checkbox(&mut config.independent_loop, "\u{72ec}\u{7acb}\u{5faa}\u{73af}\u{6a21}\u{5f0f}")
-            .on_hover_text("\u{5f00}\u{542f}\u{540e}\u{6bcf}\u{4e2a}\u{6309}\u{952e}\u{72ec}\u{7acb}\u{5faa}\u{73af}\u{ff0c}\u{5173}\u{95ed}\u{540e}\u{6309}\u{987a}\u{5e8f}\u{9010}\u{952e}\u{6267}\u{884c}");
-
-        ui.add_space(6.0);
+        ui.checkbox(&mut config.independent_loop, "独立循环模式")
+            .on_hover_text("开启后每个自动按键独立循环，关闭后按顺序逐键执行");
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("\u{6700}\u{5927}\u{5faa}\u{73af}\u{6b21}\u{6570}:")
-                    .color(TEXT_SECONDARY),
-            );
+            ui.label(egui::RichText::new("最大循环次数:").color(TEXT_SECONDARY));
             ui.add(
                 egui::DragValue::new(&mut config.max_loops)
                     .range(-1..=1_000_000)
                     .speed(1),
-            )
-            .on_hover_cursor(egui::CursorIcon::Default);
-            ui.label(egui::RichText::new("(-1 \u{4e3a}\u{65e0}\u{9650})").color(TEXT_MUTED));
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("\u{5168}\u{5c40}\u{968f}\u{673a}\u{5ef6}\u{8fdf}:")
-                    .color(TEXT_SECONDARY),
             );
-            ui.add_sized(
-                [50.0, 28.0],
+            ui.label(
+                egui::RichText::new("−1 为无限")
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("全局随机延迟:").color(TEXT_SECONDARY));
+            ui.add(
                 egui::DragValue::new(&mut config.global_random_delay)
                     .range(0..=5000)
                     .speed(10),
-            )
-            .on_hover_cursor(egui::CursorIcon::Default);
-            ui.label(egui::RichText::new("ms").color(TEXT_MUTED));
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("\u{65f6}\u{5e8f}\u{53d8}\u{5316}\u{7ea7}\u{522b}:")
-                    .color(TEXT_SECONDARY),
             );
+            ui.label(egui::RichText::new("ms").size(11.0).color(TEXT_MUTED));
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("连发间隔:").color(TEXT_SECONDARY));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut config.rapid_interval_ms)
+                        .range(MIN_DELAY_MS..=MAX_DELAY_MS)
+                        .speed(1),
+                )
+                .on_hover_text("当前配置所有手动连发键的补发间隔")
+                .changed()
+            {
+                crate::resident::settings_changed();
+            }
+            ui.label(egui::RichText::new("ms").size(11.0).color(TEXT_MUTED));
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("时序变化级别:").color(TEXT_SECONDARY));
             egui::ComboBox::from_id_salt("timing_level")
                 .selected_text(match config.timing_variation_level {
-                    0 => "0 - \u{57fa}\u{7840}",
-                    1 => "1 - \u{6807}\u{51c6}",
-                    _ => "2 - \u{62df}\u{4eba}",
+                    0 => "0 - 基础",
+                    1 => "1 - 标准",
+                    _ => "2 - 拟人",
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut config.timing_variation_level,
-                        0,
-                        "0 - \u{57fa}\u{7840}",
-                    );
-                    ui.selectable_value(
-                        &mut config.timing_variation_level,
-                        1,
-                        "1 - \u{6807}\u{51c6}",
-                    );
-                    ui.selectable_value(
-                        &mut config.timing_variation_level,
-                        2,
-                        "2 - \u{62df}\u{4eba}",
-                    );
+                    for (value, label) in [(0, "0 - 基础"), (1, "1 - 标准"), (2, "2 - 拟人")]
+                    {
+                        ui.selectable_value(&mut config.timing_variation_level, value, label);
+                    }
                 });
         });
     }
 
     fn render_target_settings(&mut self, ui: &mut egui::Ui) {
-        if !GlobalHooks::mouse_available() {
-            ui.label(
-                egui::RichText::new("Ctrl+右键拖动不可用，可从列表绑定")
-                    .size(11.0)
-                    .color(TEXT_MUTED),
-            );
-        }
         let bound = self.bound_window.snapshot();
-        match bound {
-            Some(snapshot) => {
-                let target = snapshot.target();
-                let title = target.title();
-                let valid = target.validate();
-                egui::Frame::none()
-                    .fill(CONTROL_BG)
-                    .stroke(egui::Stroke::new(1.0, BORDER))
-                    .rounding(egui::Rounding::same(3.0))
-                    .inner_margin(egui::Margin::same(7.0))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "\u{5df2}\u{7ed1}\u{5b9a}: {}",
-                                if title.is_empty() {
-                                    format!("{:#x}", target.hwnd())
-                                } else {
-                                    title
-                                }
-                            ))
-                            .color(TEXT_PRIMARY),
-                        );
-                    });
-                if !valid {
-                    ui.colored_label(STOP_RED, "\u{7a97}\u{53e3}\u{5df2}\u{5931}\u{6548}");
-                }
-                if ui
-                    .add(subtle_button("\u{89e3}\u{9664}\u{7ed1}\u{5b9a}"))
-                    .clicked()
-                {
-                    self.bound_window.clear();
-                    let _ = self.command_tx.send(AppCommand::Stop);
-                    *self.status.write() =
-                        "\u{5df2}\u{89e3}\u{9664}\u{7a97}\u{53e3}\u{7ed1}\u{5b9a}".to_owned();
-                }
+        if let Some(snapshot) = bound {
+            let target = snapshot.target();
+            let title = target.title();
+            let title = if title.is_empty() {
+                format!("{:#x}", target.hwnd())
+            } else {
+                title
+            };
+            let valid = target.validate();
+            ui.label(
+                egui::RichText::new(if valid {
+                    "已绑定窗口"
+                } else {
+                    "绑定窗口已失效"
+                })
+                .strong()
+                .size(12.0)
+                .color(if valid { MINT } else { STOP_RED }),
+            );
+            ui.add(egui::Label::new(&title).truncate())
+                .on_hover_text(&title);
+            if ui.add(subtle_button("解除绑定")).clicked() {
+                self.bound_window.clear();
+                let _ = self.command_tx.send(AppCommand::BindingChanged);
+                *self.status.write() = "已解除窗口绑定".to_owned();
             }
-            None => {
-                ui.label(
-                    egui::RichText::new(
-                        "\u{672a}\u{7ed1}\u{5b9a}\u{7a97}\u{53e3} (\u{4e0d}\u{4f1a}\u{53d1}\u{9001}\u{6309}\u{952e})",
-                    )
-                    .color(TEXT_SECONDARY),
-                );
-                if ui
-                    .add(subtle_button("\u{9009}\u{62e9}\u{7a97}\u{53e3}..."))
-                    .clicked()
-                {
-                    self.show_window_selector = true;
-                    self.available_windows = enumerate_windows();
-                }
+        } else {
+            let hint = if GlobalHooks::mouse_available() {
+                "按住右键，移到目标窗口后松开"
+            } else {
+                "右键拖动不可用，可从列表绑定"
+            };
+            ui.label(egui::RichText::new(hint).size(12.0).color(TEXT_SECONDARY));
+            if ui
+                .add(subtle_button("选择窗口…"))
+                .on_hover_text("从当前窗口列表中选择发送目标")
+                .clicked()
+            {
+                self.show_window_selector = true;
+                self.available_windows = enumerate_windows();
             }
         }
+    }
 
+    fn render_window_selector(&mut self, ctx: &egui::Context) {
         if self.show_window_selector {
-            ui.add_space(6.0);
-            egui::Window::new("\u{9009}\u{62e9}\u{76ee}\u{6807}\u{7a97}\u{53e3}")
+            egui::Window::new("选择目标窗口")
                 .collapsible(false)
                 .resizable(false)
-                .show(ui.ctx(), |ui| {
+                .show(ctx, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(300.0)
                         .show(ui, |ui| {
@@ -984,7 +1334,8 @@ impl AutoKeyApp {
                                 if ui.add(subtle_button(&window.title)).clicked() {
                                     match self.bound_window.bind_candidate(window.hwnd) {
                                         Ok(snapshot) => {
-                                            let _ = self.command_tx.send(AppCommand::Stop);
+                                            let _ =
+                                                self.command_tx.send(AppCommand::BindingChanged);
                                             *self.status.write() = format!(
                                                 "\u{5df2}\u{7ed1}\u{5b9a}: {}",
                                                 snapshot.target().title()
@@ -1005,17 +1356,16 @@ impl AutoKeyApp {
                     }
                 });
         }
-
-        ui.add_space(4.0);
     }
 
     fn render_profile_settings(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("名称:").color(TEXT_SECONDARY));
-            ui.text_edit_singleline(&mut self.profile_name_edit);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.profile_name_edit)
+                    .desired_width(ui.available_width()),
+            );
         });
-
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.add(subtle_button("保存")).clicked() {
                 self.cancel_capture();
@@ -1025,31 +1375,137 @@ impl AutoKeyApp {
                 self.cancel_capture();
                 self.profiles.load(self.profile_name_edit.clone());
             }
-            if ui.add(danger_button("删除")).clicked() {
+            if ui
+                .add(egui::Button::new(
+                    egui::RichText::new("删除").color(STOP_RED),
+                ))
+                .clicked()
+            {
                 self.cancel_capture();
                 self.profiles.delete(self.profile_name_edit.clone());
             }
         });
+    }
 
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("切换配置:").color(TEXT_SECONDARY));
-            let current = self.preferences.read().selected_config.clone();
-            let mut selected = current.clone();
-            egui::ComboBox::from_id_salt("config_selector")
-                .width(150.0)
-                .selected_text(&current)
-                .show_ui(ui, |ui| {
-                    for name in self.profiles.names() {
-                        ui.selectable_value(&mut selected, name.clone(), name);
+    fn profile_selector(&mut self, ui: &mut egui::Ui, width: f32) {
+        let current = self.preferences.read().selected_config.clone();
+        let mut selected = current.clone();
+        egui::ComboBox::from_id_salt("config_selector")
+            .width(width)
+            .truncate()
+            .selected_text(&current)
+            .show_ui(ui, |ui| {
+                for name in self.profiles.names() {
+                    ui.selectable_value(&mut selected, name.clone(), name);
+                }
+            })
+            .response
+            .on_hover_text(&current);
+        if selected != current {
+            self.cancel_capture();
+            self.combo_edit = None;
+            self.profiles.load(selected);
+        }
+    }
+
+    fn render_combo_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut edit) = self.combo_edit.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        let mut parsed = Ok(Vec::new());
+        egui::Window::new(format!("{} 键的组合", combo_key_token(edit.trigger)))
+            .id(egui::Id::new("combo_editor"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 86.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(300.0);
+                ui.label("前置键（按下顺序）");
+                ui.add(
+                    egui::TextEdit::singleline(&mut edit.value)
+                        .desired_width(310.0)
+                        .char_limit(96)
+                        .hint_text("A D G"),
+                )
+                .on_hover_text("按顺序填入前置键，用空格分隔。支持 A–Z、0–9、F1–F24、LEFT 等方向、ENTER、SPACE 和 NUM0–NUM9。");
+                parsed = parse_combo_prefix(&edit.value, edit.trigger);
+                match &parsed {
+                    Ok(keys) if !keys.is_empty() => {
+                        ui.label(combo_sequence(keys, edit.trigger));
+                        egui::Grid::new("combo_min_intervals")
+                            .num_columns(2)
+                            .min_col_width(100.0)
+                            .show(ui, |ui| {
+                                ui.label("按键");
+                                ui.label("最短间隔（秒）").on_hover_text(
+                                    "距离上次按下不足此间隔时，组合跳过该键，其余键照常发送。独立行仍按自己的延迟运行。0 表示不限。",
+                                );
+                                ui.end_row();
+                                for vk in keys.iter().copied().chain(Some(edit.trigger)) {
+                                    ui.label(combo_key_token(vk));
+                                    ui.push_id(vk, |ui| {
+                                        let interval = edit.min_intervals_ms.entry(vk).or_default();
+                                        ui.add(
+                                            egui::DragValue::from_get_set(|seconds| {
+                                                if let Some(seconds) = seconds {
+                                                    *interval = (seconds * 1000.0).round() as u32;
+                                                }
+                                                f64::from(*interval) / 1000.0
+                                            })
+                                            .range(0.0..=f64::from(MAX_DELAY_MS) / 1000.0)
+                                            .speed(0.1)
+                                            .custom_formatter(|seconds, _| {
+                                                format!("{seconds:.3}")
+                                                    .trim_end_matches('0')
+                                                    .trim_end_matches('.')
+                                                    .to_owned()
+                                            }),
+                                        );
+                                    });
+                                    ui.end_row();
+                                }
+                            });
                     }
+                    Ok(_) => {
+                        ui.label(format!("仅 {}", combo_key_token(edit.trigger)));
+                    }
+                    Err(error) => {
+                        ui.colored_label(STOP_RED, error);
+                    }
+                }
+                ui.horizontal(|ui| {
+                    save = ui.add_enabled(parsed.is_ok(), subtle_button("保存组合")).clicked();
+                    if ui.add(subtle_button("清空")).clicked() {
+                        edit.value.clear();
+                        edit.min_intervals_ms.clear();
+                    }
+                    cancel = ui.add(subtle_button("取消")).clicked();
                 });
-            if selected != current {
-                self.cancel_capture();
-                self.profiles.load(selected);
+            });
+        if save {
+            if let Ok(keys) = parsed {
+                let mut config = self.config.write();
+                if let Some(row) = config
+                    .keys
+                    .get_mut(edit.row)
+                    .filter(|row| row.vk_code == edit.trigger)
+                {
+                    if row.combo_prefix.is_empty() && !keys.is_empty() {
+                        row.rapid_fire = true;
+                    }
+                    row.combo_prefix = keys;
+                    row.combo_min_interval_ms = edit.min_intervals_ms;
+                    row.sanitize_combo();
+                    crate::resident::settings_changed();
+                }
             }
-        });
-        ui.add_space(8.0);
+        } else if open && !cancel && !ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.combo_edit = Some(edit);
+        }
     }
 
     fn render_key_table(&mut self, ctx: &egui::Context) {
@@ -1060,64 +1516,104 @@ impl AutoKeyApp {
                     .inner_margin(egui::Margin::symmetric(10.0, 0.0)),
             )
             .show(ctx, |ui| {
-                ui.add_space(10.0);
+                ui.add_space(if ctx.screen_rect().height() < 590.0 {
+                    1.0
+                } else {
+                    4.0
+                });
                 ui.scope(|ui| {
-                    let enabled_count = self
-                        .config
-                        .read()
-                        .keys
-                        .iter()
-                        .filter(|key| key.enabled)
-                        .count();
-
+                    let (enabled_count, rapid_count) = {
+                        let config = self.config.read();
+                        (
+                            config
+                                .keys
+                                .iter()
+                                .filter(|k| k.enabled && k.vk_code != 0)
+                                .count(),
+                            config
+                                .keys
+                                .iter()
+                                .filter(|k| {
+                                    (k.rapid_fire || !k.combo_prefix.is_empty()) && k.vk_code != 0
+                                })
+                                .count(),
+                        )
+                    };
+                    let short = ctx.screen_rect().height() < 590.0;
+                    if short {
+                        ui.spacing_mut().interact_size.y = 19.0;
+                        ui.spacing_mut().button_padding.y = 1.0;
+                    }
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new("按键调度")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{KEY_SLOT_COUNT} 个按键槽 / {enabled_count} 个已启用"
-                                ))
+                        ui.label(
+                            egui::RichText::new("按键调度")
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{KEY_SLOT_COUNT} 个槽位"))
                                 .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                        let master = crate::resident::master_enabled();
+                        let label = if master {
+                            "连发与组合：开"
+                        } else {
+                            "连发与组合：关"
+                        };
+                        if ui
+                            .add(subtle_button(label).selected(master))
+                            .on_hover_text("Ctrl+Shift+Z 切换连发和组合，自动调度独立启停")
+                            .clicked()
+                        {
+                            crate::resident::toggle_master();
+                        }
+                        ui.label(
+                            egui::RichText::new("Ctrl+Shift+Z")
+                                .size(11.0)
                                 .color(TEXT_SECONDARY),
-                            );
-                        });
-
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{rapid_count} 个手动键"))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                        status_chip(
+                            ui,
+                            &format!("自动 {enabled_count}"),
+                            ACCENT_BLUE_DARK,
+                            ACCENT_BLUE_SOFT,
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(subtle_button("反选")).clicked() {
+                            if ui
+                                .add(subtle_button("反选"))
+                                .on_hover_text("反选已设置按键的「启用」，不改变连发")
+                                .clicked()
+                            {
                                 for key in &mut self.config.write().keys {
                                     key.enabled = key.vk_code != 0 && !key.enabled;
                                 }
                             }
-                            if ui.add(subtle_button("全选")).clicked() {
+                            if ui
+                                .add(subtle_button("全选"))
+                                .on_hover_text("启用所有已设置的按键，不改变连发")
+                                .clicked()
+                            {
                                 for key in &mut self.config.write().keys {
                                     key.enabled = key.vk_code != 0;
                                 }
                             }
                         });
                     });
-
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(3.0);
-
-                    ui.label(
-                        egui::RichText::new("按键、延迟和启用状态")
-                            .size(12.0)
-                            .strong()
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(3.0);
-
-                    let single_grid_height =
-                        (KEY_SLOT_COUNT + 1) as f32 * (KEY_ROW_HEIGHT + KEY_ROW_GAP) + 4.0;
-                    let two_columns = ui.available_height() < single_grid_height;
-                    ui.spacing_mut().interact_size.y = KEY_ROW_HEIGHT;
-                    ui.spacing_mut().button_padding = egui::vec2(3.0, 2.0);
+                    let budget = (ui.available_height() - 3.0) / (KEY_SLOT_COUNT + 1) as f32;
+                    let gap = if budget < 22.0 { 1.0 } else { KEY_ROW_GAP };
+                    let row_height = (budget - gap).clamp(15.0, 32.0).floor();
+                    ui.spacing_mut().interact_size.y = row_height;
+                    ui.spacing_mut().icon_width = row_height.min(16.0) - 1.0;
+                    ui.spacing_mut().icon_width_inner = 9.0;
+                    ui.spacing_mut().button_padding =
+                        egui::vec2(3.0, if row_height < 21.0 { 0.0 } else { 1.0 });
 
                     let show_run_indicators = self
                         .active_profile
@@ -1127,189 +1623,237 @@ impl AutoKeyApp {
                     let config = self.config.read();
                     let key_running = self.key_running.read();
                     let mut edits = Vec::new();
-                    let mut render_grid = |ui: &mut egui::Ui, start, end| {
-                        let widths = key_table_widths(ui.available_width(), two_columns);
-                        let headers = if two_columns {
-                            ["#", "按键", "延迟(ms)", "随机(ms)", "启用", "状态"]
-                        } else {
-                            ["#", "按键", "基础延迟(ms)", "随机范围(ms)", "启用", "状态"]
-                        };
-                        let column_gap = if two_columns { 5.0 } else { 12.0 };
-                        egui::Grid::new(("key_table", start))
-                            .min_col_width(0.0)
-                            .min_row_height(KEY_ROW_HEIGHT)
-                            .spacing(egui::vec2(column_gap, KEY_ROW_GAP))
-                            .show(ui, |ui| {
-                                for (text, width) in headers.into_iter().zip(widths) {
-                                    ui.add_sized(
-                                        [width, KEY_ROW_HEIGHT],
-                                        egui::Label::new(
-                                            egui::RichText::new(text)
-                                                .strong()
-                                                .size(12.0)
-                                                .color(TEXT_SECONDARY),
-                                        )
-                                        .extend(),
-                                    );
-                                }
-                                ui.end_row();
-
-                                for (index, key) in
-                                    config.keys.iter().enumerate().take(end).skip(start)
-                                {
-                                    let is_capturing =
-                                        self.key_capture.active_slot() == Some(index);
-                                    let is_active = show_run_indicators
-                                        && key_running.get(index).copied().unwrap_or(false);
-                                    ui.add_sized(
-                                        [widths[0], KEY_ROW_HEIGHT],
-                                        egui::Label::new(
-                                            egui::RichText::new((index + 1).to_string())
-                                                .size(13.0)
-                                                .color(TEXT_SECONDARY),
+                    let mut combo_edit = None;
+                    let (widths, column_gap) = key_table_widths(ui.available_width());
+                    let headers = [
+                        "#",
+                        "按键",
+                        "组合",
+                        "基础延迟(ms)",
+                        "随机范围(ms)",
+                        "连发",
+                        "启用",
+                        "状态",
+                    ];
+                    let capturing = self.key_capture.active_slot();
+                    egui::Grid::new("key_table")
+                        .with_row_color(move |row, _| {
+                            if row == 0 {
+                                Some(HEADER_BG)
+                            } else if capturing == Some(row - 1) {
+                                Some(ACCENT_BLUE_SOFT)
+                            } else if row % 2 == 0 {
+                                Some(PANEL_BG)
+                            } else {
+                                None
+                            }
+                        })
+                        .min_col_width(0.0)
+                        .min_row_height(row_height)
+                        .spacing(egui::vec2(column_gap, gap))
+                        .show(ui, |ui| {
+                            for (text, width) in headers.into_iter().zip(widths) {
+                                ui.add_sized(
+                                    [width, row_height],
+                                    egui::Label::new(
+                                        egui::RichText::new(text).strong().size(12.0).color(
+                                            match text {
+                                                "连发" => MINT,
+                                                "启用" => ACCENT_BLUE_DARK,
+                                                _ => TEXT_SECONDARY,
+                                            },
                                         ),
-                                    );
-
-                                    let button_text = if is_capturing {
-                                        "按键中…"
-                                    } else {
-                                        &key.key_name
-                                    };
-                                    let button = egui::Button::new(
-                                        egui::RichText::new(button_text).size(13.0),
                                     )
-                                    .truncate()
-                                    .rounding(egui::Rounding::same(3.0))
-                                    .fill(if is_capturing {
-                                        ACCENT_BLUE_SOFT
-                                    } else {
-                                        CARD_BG
+                                    .extend(),
+                                );
+                            }
+                            ui.end_row();
+
+                            for (index, key) in config.keys.iter().enumerate().take(KEY_SLOT_COUNT)
+                            {
+                                let is_capturing = capturing == Some(index);
+                                let is_manual = (key.rapid_fire || !key.combo_prefix.is_empty())
+                                    && crate::resident::active(index);
+                                let is_auto = show_run_indicators
+                                    && key_running.get(index).copied().unwrap_or(false);
+                                ui.add_sized(
+                                    [widths[0], row_height],
+                                    egui::Label::new(
+                                        egui::RichText::new((index + 1).to_string())
+                                            .size(13.0)
+                                            .color(TEXT_SECONDARY),
+                                    ),
+                                );
+
+                                if keycap(ui, widths[1], key, is_capturing).clicked() {
+                                    if is_capturing {
+                                        self.cancel_capture();
+                                    } else if !self.key_capture.arm(index) {
+                                        *self.status.write() =
+                                            "请先让调度器窗口获得焦点，再点击按键槽录入".into();
+                                    }
+                                }
+
+                                let combo_text = if key.combo_prefix.is_empty() {
+                                    "设置…".to_owned()
+                                } else {
+                                    combo_sequence(&key.combo_prefix, key.vk_code)
+                                };
+                                let combo_button = subtle_button(&combo_text).truncate();
+                                if ui
+                                    .add_sized([widths[2], row_height], |ui: &mut egui::Ui| {
+                                        ui.add_enabled(key.vk_code != 0, combo_button)
                                     })
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        if is_capturing {
-                                            ACCENT_BLUE
+                                    .on_hover_text(if key.combo_prefix.is_empty() {
+                                        if key.vk_code == 0 {
+                                            "请先设置主键"
                                         } else {
-                                            BORDER_STRONG
-                                        },
-                                    ));
-                                    if ui
-                                        .add_sized([widths[1], KEY_ROW_HEIGHT], button)
-                                        .on_hover_text(button_text)
-                                        .clicked()
-                                    {
-                                        if is_capturing {
-                                            self.cancel_capture();
-                                        } else if !self.key_capture.arm(index) {
-                                            *self.status.write() =
-                                                "请先让调度器窗口获得焦点，再点击按键槽录入".into();
+                                            "设置在主键前依次按下的键"
                                         }
-                                    }
-
-                                    let mut base_delay = key.base_delay;
-                                    ui.add_sized(
-                                        [widths[2], KEY_ROW_HEIGHT],
-                                        egui::DragValue::new(&mut base_delay)
-                                            .range(MIN_DELAY_MS..=MAX_DELAY_MS)
-                                            .speed(10),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::Default);
-
-                                    let mut random_range = key.random_range;
-                                    ui.add_sized(
-                                        [widths[3], KEY_ROW_HEIGHT],
-                                        egui::DragValue::new(&mut random_range)
-                                            .range(0..=MAX_DELAY_MS)
-                                            .speed(10),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::Default);
-
-                                    let mut enabled = key.enabled;
-                                    ui.add_sized(
-                                        [widths[4], KEY_ROW_HEIGHT],
-                                        egui::Checkbox::without_text(&mut enabled),
-                                    );
-                                    if base_delay != key.base_delay
-                                        || random_range != key.random_range
-                                        || enabled != key.enabled
-                                    {
-                                        edits.push((index, base_delay, random_range, enabled));
-                                    }
-
-                                    let (indicator, color) = if is_active {
-                                        ("●", START_GREEN)
                                     } else {
-                                        ("○", TEXT_MUTED)
-                                    };
-                                    ui.add_sized(
-                                        [widths[5], KEY_ROW_HEIGHT],
-                                        egui::Label::new(
-                                            egui::RichText::new(indicator).size(14.0).color(color),
-                                        ),
-                                    );
-                                    ui.end_row();
+                                        &combo_text
+                                    })
+                                    .clicked()
+                                {
+                                    self.cancel_capture();
+                                    combo_edit = Some(ComboEdit {
+                                        row: index,
+                                        trigger: key.vk_code,
+                                        min_intervals_ms: key.combo_min_interval_ms.clone(),
+                                        value: key
+                                            .combo_prefix
+                                            .iter()
+                                            .copied()
+                                            .map(combo_key_token)
+                                            .collect::<Vec<_>>()
+                                            .join(" "),
+                                    });
                                 }
-                            });
-                    };
 
-                    if two_columns {
-                        let midpoint = KEY_SLOT_COUNT.div_ceil(2);
-                        ui.columns(2, |columns| {
-                            render_grid(&mut columns[0], 0, midpoint);
-                            render_grid(&mut columns[1], midpoint, KEY_SLOT_COUNT);
+                                let mut base_delay = key.base_delay;
+                                ui.add_sized(
+                                    [widths[3], row_height],
+                                    egui::DragValue::new(&mut base_delay)
+                                        .range(MIN_DELAY_MS..=MAX_DELAY_MS)
+                                        .speed(10),
+                                )
+                                .on_hover_text("自动调度的基础延迟。拖动调整，点击可输入毫秒数。");
+
+                                let mut random_range = key.random_range;
+                                ui.add_sized(
+                                    [widths[4], row_height],
+                                    egui::DragValue::new(&mut random_range)
+                                        .range(0..=MAX_DELAY_MS)
+                                        .speed(10),
+                                )
+                                .on_hover_text("自动调度的随机范围。拖动调整，点击可输入毫秒数。");
+
+                                let mut rapid_fire = key.rapid_fire;
+                                mode_check(ui, widths[5], &mut rapid_fire, MINT, MINT_SOFT)
+                                    .on_hover_text(
+                                    "在绑定窗口按住此键时，按连发间隔补发组合。设有最短间隔的成员到期时短按一次。",
+                                );
+                                let mut enabled = key.enabled;
+                                mode_check(
+                                    ui,
+                                    widths[6],
+                                    &mut enabled,
+                                    ACCENT_BLUE,
+                                    ACCENT_BLUE_SOFT,
+                                )
+                                .on_hover_text("让这一行参与自动调度，由启动按钮或左 Alt 控制。");
+                                if base_delay != key.base_delay
+                                    || random_range != key.random_range
+                                    || enabled != key.enabled
+                                    || rapid_fire != key.rapid_fire
+                                {
+                                    edits.push((
+                                        index,
+                                        base_delay,
+                                        random_range,
+                                        rapid_fire,
+                                        enabled,
+                                    ));
+                                }
+
+                                let (indicator, color, hint) = if is_manual {
+                                    ("●", MINT, "正在手动连发")
+                                } else if is_auto {
+                                    ("●", ACCENT_BLUE, "正在自动调度")
+                                } else {
+                                    ("○", TEXT_MUTED, "当前未发送")
+                                };
+                                ui.add_sized(
+                                    [widths[7], row_height],
+                                    egui::Label::new(
+                                        egui::RichText::new(indicator).size(14.0).color(color),
+                                    ),
+                                )
+                                .on_hover_text(hint);
+                                ui.end_row();
+                            }
                         });
-                    } else {
-                        render_grid(ui, 0, KEY_SLOT_COUNT);
-                    }
-
                     drop(key_running);
                     drop(config);
+                    if combo_edit.is_some() {
+                        self.combo_edit = combo_edit;
+                    }
                     if !edits.is_empty() {
                         let mut config = self.config.write();
-                        for (index, base_delay, random_range, enabled) in edits {
+                        for (index, base_delay, random_range, rapid_fire, enabled) in edits {
                             if let Some(key) = config.keys.get_mut(index) {
                                 key.base_delay = base_delay;
                                 key.random_range = random_range;
                                 key.enabled = enabled;
+                                key.rapid_fire = rapid_fire;
                             }
                         }
+                        crate::resident::settings_changed();
                     }
                 });
             });
+        self.render_combo_editor(ctx);
     }
 
     fn render_status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(28.0)
+            .exact_height(if ctx.screen_rect().height() < 590.0 {
+                22.0
+            } else {
+                26.0
+            })
             .frame(
                 egui::Frame::none()
                     .fill(PANEL_BG)
                     .stroke(egui::Stroke::new(1.0, BORDER))
-                    .inner_margin(egui::Margin::symmetric(12.0, 4.0)),
+                    .inner_margin(egui::Margin::symmetric(12.0, 1.0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let status = self.status.read().clone();
-                    ui.label(egui::RichText::new(status).size(12.0).color(TEXT_SECONDARY));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !GlobalHooks::keyboard_available() {
-                            status_chip(
-                                ui,
-                                "全局快捷键不可用",
-                                WARNING_ORANGE,
-                                egui::Color32::from_rgb(255, 244, 232),
-                            );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !GlobalHooks::keyboard_available() {
+                        status_chip(
+                            ui,
+                            "左 Alt、连发不可用",
+                            WARNING_ORANGE,
+                            egui::Color32::from_rgb(255, 244, 232),
+                        );
+                    }
+                    if let Some(name) = self.active_profile.read().as_ref() {
+                        if name != &self.preferences.read().selected_config {
+                            status_chip(ui, &format!("正在执行: {name}"), MINT, MINT_SOFT);
                         }
-                        if let Some(name) = self.active_profile.read().as_ref() {
-                            if name != &self.preferences.read().selected_config {
-                                status_chip(
-                                    ui,
-                                    &format!("正在执行: {name}"),
-                                    START_GREEN_DARK,
-                                    CONTROL_BG,
-                                );
-                            }
-                        }
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let status = self.status.read();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&*status)
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&*status);
                     });
                 });
             });
@@ -1325,33 +1869,34 @@ impl eframe::App for AutoKeyApp {
         let edit_gate = self.profiles.edit_gate.clone();
         let _edit = edit_gate.lock();
         self.sync_background_profile();
-        setup_visuals(ctx);
         if !self.placement_checked {
             self.placement_checked = crate::window::check_own_window_placement();
         }
 
-        if self
+        let requested_show = || {
+            ctx.data(|data| {
+                data.get_temp::<bool>(egui::Id::new("main_window_explicitly_shown"))
+                    .unwrap_or(false)
+            })
+        };
+        if self.autostart_hide_at.is_some() && requested_show() {
+            self.autostart_hide_at = None;
+        } else if self
             .autostart_hide_at
             .is_some_and(|hide_at| Instant::now() >= hide_at)
         {
-            self.cancel_capture();
+            self.key_capture.cancel_unfinished();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             crate::window::hide_own_main_window();
             self.autostart_hide_at = None;
             crate::logging::log_event("autostart", "main viewport hidden after first render");
+            // An explicit restore may have raced with the startup hide.
+            if requested_show() {
+                show_main_window(ctx);
+            }
         }
 
-        let lost_focus = ctx.input(|input| {
-            !input.focused
-                || input
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, egui::Event::WindowFocused(false)))
-        });
-        if lost_focus {
-            self.cancel_capture();
-        }
-        self.key_capture.apply_result(&self.config);
+        self.key_capture.update(&self.config);
         self.process_focused_window_hotkeys(ctx);
 
         // Poll tray events for autostart toggle only.
@@ -1361,34 +1906,25 @@ impl eframe::App for AutoKeyApp {
             tray.poll(); // handles autostart toggle
         }
 
-        let icon_profile = self.displayed_profile();
-        if let Some(tray) = &mut self.tray {
-            let running = self.is_running.load(Ordering::Acquire);
-            tray.update(running, &icon_profile);
-        }
-
-        // Update window and taskbar icons when either running state or config changes.
-        if self.taskbar.enabled() {
-            let running = self.is_running.load(Ordering::Acquire);
-            let name = icon_profile;
-            let state = (running, name.clone());
-            let needs_refresh = self.last_icon_state.as_ref() != Some(&state);
-            let retry_ready = self
-                .last_icon_attempt
+        let icon_status = IconStatus {
+            running: self.is_running.load(Ordering::Acquire),
+            repeat_enabled: crate::resident::master_enabled(),
+        };
+        let state = (icon_status, self.displayed_profile());
+        let needs_refresh = self.last_icon_state.as_ref() != Some(&state);
+        let retry_ready =
+            self.last_icon_attempt
                 .as_ref()
-                .map(|(attempted_state, attempted_at)| {
+                .is_none_or(|(attempted_state, attempted_at)| {
                     attempted_state != &state
                         || attempted_at.elapsed() >= TASKBAR_ICON_RETRY_INTERVAL
-                })
-                .unwrap_or(true);
+                });
 
-            if needs_refresh && retry_ready {
-                self.last_icon_attempt = Some((state.clone(), Instant::now()));
-                let icon = create_window_icon(running);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
-                if self.taskbar.update(running, &name) {
-                    self.last_icon_state = Some(state);
-                }
+        if needs_refresh && retry_ready {
+            self.last_icon_state = None;
+            self.last_icon_attempt = Some((state.clone(), Instant::now()));
+            if self.taskbar.update(icon_status, &state.1) {
+                self.last_icon_state = Some(state);
             }
         }
 
@@ -1459,7 +1995,6 @@ impl eframe::App for AutoKeyApp {
             self.render_settings(ctx);
             self.render_key_table(ctx);
         }
-
         let repaint_after = if self.close_save.is_some() {
             Duration::from_millis(25)
         } else if self.is_running.load(Ordering::Acquire)
@@ -1502,7 +2037,10 @@ pub fn run_gui(
         )
     };
 
-    let icon = Arc::new(create_window_icon(false));
+    let icon = Arc::new(create_window_icon(IconStatus {
+        running: false,
+        repeat_enabled: crate::resident::master_enabled(),
+    }));
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([width, height.min(700.0)])
@@ -1540,6 +2078,7 @@ pub fn run_gui(
             };
             key_capture.attach(native.hwnd.get(), cc.egui_ctx.clone());
             crate::logging::log_event("renderer", "active=glow");
+            setup_visuals(&cc.egui_ctx);
             install_chinese_font_fallback(&cc.egui_ctx);
             let app = AutoKeyApp::new(
                 config,

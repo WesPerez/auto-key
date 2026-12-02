@@ -12,6 +12,12 @@ use std::io::Write;
 pub const ICON_SIZE: usize = 256;
 const ICO_SIZES: &[usize] = &[16, 32, 48, 64, 128, 256];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IconStatus {
+    pub running: bool,
+    pub repeat_enabled: bool,
+}
+
 #[derive(Clone, Copy)]
 struct IconMetrics {
     size: usize,
@@ -52,6 +58,10 @@ const PANEL_GLOW: Rgba = Rgba::with_alpha(255, 255, 255, 34);
 const ROUTE_SHADOW: Rgba = Rgba::with_alpha(8, 26, 42, 95);
 const ROUTE_MAIN: Rgba = Rgba::rgb(242, 250, 255);
 const ROUTE_ACCENT: Rgba = Rgba::rgb(94, 220, 255);
+const REPEAT_OFF_BG_TOP: Rgba = Rgba::rgb(77, 21, 32);
+const REPEAT_OFF_BG_BOTTOM: Rgba = Rgba::rgb(203, 53, 64);
+const REPEAT_OFF_ROUTE_SHADOW: Rgba = Rgba::with_alpha(49, 8, 18, 95);
+const REPEAT_OFF_ROUTE_ACCENT: Rgba = Rgba::rgb(255, 185, 184);
 const WHITE: Rgba = Rgba::rgb(255, 255, 255);
 const ACCENT_RUNNING: Rgba = Rgba::rgb(76, 175, 80);
 const ACCENT_STOPPED: Rgba = Rgba::rgb(211, 47, 47);
@@ -59,32 +69,32 @@ const BADGE_TEXT: Rgba = Rgba::rgb(9, 55, 93);
 
 /// Render a full RGBA buffer for the given state + config name.
 /// The badge text is derived from the config name (default → "0").
-pub fn render_icon_rgba(is_running: bool, config_name: &str) -> Vec<u8> {
-    render_icon_rgba_at(ICON_SIZE, is_running, config_name)
+pub fn render_icon_rgba(status: IconStatus, config_name: &str) -> Vec<u8> {
+    render_icon_rgba_at(ICON_SIZE, status, config_name)
 }
 
 /// Render a full RGBA buffer at the requested icon size.
-pub fn render_icon_rgba_at(size: usize, is_running: bool, config_name: &str) -> Vec<u8> {
-    render_icon_rgba_at_with_badge(size, is_running, config_name, true)
+pub fn render_icon_rgba_at(size: usize, status: IconStatus, config_name: &str) -> Vec<u8> {
+    render_icon_rgba_at_with_badge(size, status, config_name, true)
 }
 
 /// Render a full RGBA buffer without a config badge.
-pub fn render_icon_rgba_unbadged(is_running: bool) -> Vec<u8> {
-    render_icon_rgba_at_unbadged(ICON_SIZE, is_running)
+pub fn render_icon_rgba_unbadged(status: IconStatus) -> Vec<u8> {
+    render_icon_rgba_at_unbadged(ICON_SIZE, status)
 }
 
 /// Render a full RGBA buffer at the requested icon size without a config badge.
-pub fn render_icon_rgba_at_unbadged(size: usize, is_running: bool) -> Vec<u8> {
-    render_icon_rgba_at_with_badge(size, is_running, crate::config::DEFAULT_CONFIG_NAME, false)
+pub fn render_icon_rgba_at_unbadged(size: usize, status: IconStatus) -> Vec<u8> {
+    render_icon_rgba_at_with_badge(size, status, crate::config::DEFAULT_CONFIG_NAME, false)
 }
 
 /// Render a multi-size ICO without a config badge.
-pub fn render_icon_ico_unbadged(is_running: bool) -> Vec<u8> {
+pub fn render_icon_ico_unbadged(status: IconStatus) -> Vec<u8> {
     let images: Vec<(usize, Vec<u8>)> = ICO_SIZES
         .iter()
         .copied()
         .map(|size| {
-            let rgba = render_icon_rgba_at_unbadged(size, is_running);
+            let rgba = render_icon_rgba_at_unbadged(size, status);
             (size, encode_bmp_icon_image(size, rgba))
         })
         .collect();
@@ -95,7 +105,13 @@ pub fn render_icon_ico_unbadged(is_running: bool) -> Vec<u8> {
 /// Render the embedded app/EXE icon without a config badge.
 #[allow(dead_code)]
 pub fn render_app_icon_rgba_at(size: usize) -> Vec<u8> {
-    render_icon_rgba_at_unbadged(size, false)
+    render_icon_rgba_at_unbadged(
+        size,
+        IconStatus {
+            running: false,
+            repeat_enabled: true,
+        },
+    )
 }
 
 /// Render a transparent taskbar overlay badge for pinned Windows taskbar icons.
@@ -114,7 +130,7 @@ pub fn render_taskbar_overlay_rgba_at(size: usize, is_running: bool, config_name
 
 fn render_icon_rgba_at_with_badge(
     size: usize,
-    is_running: bool,
+    status: IconStatus,
     config_name: &str,
     show_badge: bool,
 ) -> Vec<u8> {
@@ -124,10 +140,19 @@ fn render_icon_rgba_at_with_badge(
     } else {
         String::new()
     };
-    let accent = if is_running {
+    let accent = if status.running {
         ACCENT_RUNNING
     } else {
         ACCENT_STOPPED
+    };
+    let (background, route_shadow, route_accent) = if status.repeat_enabled {
+        ((BG_TOP, BG_BOTTOM), ROUTE_SHADOW, ROUTE_ACCENT)
+    } else {
+        (
+            (REPEAT_OFF_BG_TOP, REPEAT_OFF_BG_BOTTOM),
+            REPEAT_OFF_ROUTE_SHADOW,
+            REPEAT_OFF_ROUTE_ACCENT,
+        )
     };
 
     let mut buf = vec![0u8; metrics.size * metrics.size * 4];
@@ -143,7 +168,7 @@ fn render_icon_rgba_at_with_badge(
             metrics.px(62.0),
         ),
         metrics.px(14.0),
-        (BG_TOP, BG_BOTTOM),
+        background,
     );
     fill_rounded_rect(
         &mut buf,
@@ -165,7 +190,7 @@ fn render_icon_rgba_at_with_badge(
         (metrics.px(17.0), metrics.px(44.0)),
         (metrics.px(31.0), metrics.px(30.0)),
         metrics.px(8.0),
-        ROUTE_SHADOW,
+        route_shadow,
     );
     stroke_line(
         &mut buf,
@@ -173,7 +198,7 @@ fn render_icon_rgba_at_with_badge(
         (metrics.px(31.0), metrics.px(30.0)),
         (metrics.px(45.0), metrics.px(30.0)),
         metrics.px(8.0),
-        ROUTE_SHADOW,
+        route_shadow,
     );
     stroke_line(
         &mut buf,
@@ -197,7 +222,7 @@ fn render_icon_rgba_at_with_badge(
         (metrics.px(39.0), metrics.px(23.0)),
         (metrics.px(47.0), metrics.px(30.0)),
         metrics.px(4.4),
-        ROUTE_ACCENT,
+        route_accent,
     );
     stroke_line(
         &mut buf,
@@ -205,7 +230,7 @@ fn render_icon_rgba_at_with_badge(
         (metrics.px(39.0), metrics.px(37.0)),
         (metrics.px(47.0), metrics.px(30.0)),
         metrics.px(4.4),
-        ROUTE_ACCENT,
+        route_accent,
     );
 
     // 3) Running/stopped state dot.
@@ -805,21 +830,64 @@ mod tests {
     #[test]
     fn renders_without_panic_for_various_states() {
         for running in [false, true] {
-            for name in ["默认", "abc", "config1", "1", "Z"] {
-                let rgba = render_icon_rgba(running, name);
-                assert_eq!(rgba.len(), ICON_SIZE * ICON_SIZE * 4);
-                // Not fully transparent
-                assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+            for repeat_enabled in [false, true] {
+                let status = IconStatus {
+                    running,
+                    repeat_enabled,
+                };
+                for name in ["默认", "abc", "config1", "1", "Z"] {
+                    let rgba = render_icon_rgba(status, name);
+                    assert_eq!(rgba.len(), ICON_SIZE * ICON_SIZE * 4);
+                    assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+                }
             }
         }
     }
 
     #[test]
     fn renders_native_icon_sizes_without_panic() {
+        let status = IconStatus {
+            running: false,
+            repeat_enabled: true,
+        };
         for size in [16, 32, 48, 64, 128, 256] {
-            let rgba = render_icon_rgba_at(size, false, "config12");
+            let rgba = render_icon_rgba_at(size, status, "config12");
             assert_eq!(rgba.len(), size * size * 4);
             assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+        }
+    }
+
+    #[test]
+    fn repeat_palette_preserves_the_automatic_status_and_profile_number() {
+        const SIZE: usize = 64;
+        let pixel = |image: &[u8], x, y| -> [u8; 4] {
+            let offset = (y * SIZE + x) * 4;
+            image[offset..offset + 4].try_into().unwrap()
+        };
+
+        for (running, accent) in [(false, ACCENT_STOPPED), (true, ACCENT_RUNNING)] {
+            for repeat_enabled in [false, true] {
+                let status = IconStatus {
+                    running,
+                    repeat_enabled,
+                };
+                let tray = render_icon_rgba_at(SIZE, status, "config12");
+                let window = render_icon_rgba_at_unbadged(SIZE, status);
+                for icon in [&tray, &window] {
+                    let [red, green, blue, alpha] = pixel(icon, 33, 45);
+                    assert_eq!(alpha, 255);
+                    if repeat_enabled {
+                        assert!(blue > red && blue > green);
+                    } else {
+                        assert!(red > green && red > blue);
+                    }
+                    assert_eq!(pixel(icon, 33, 30), ROUTE_MAIN.0);
+                    assert_eq!(pixel(icon, 19, 45), accent.0);
+                }
+                assert_eq!(pixel(&tray, 48, 31), accent.0);
+                assert!(tray.chunks_exact(4).any(|rgba| rgba == BADGE_TEXT.0));
+                assert_ne!(tray, render_icon_rgba_at(SIZE, status, "config13"));
+            }
         }
     }
 

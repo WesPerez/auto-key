@@ -1,3 +1,4 @@
+use crate::icon::IconStatus;
 use std::fs;
 use std::sync::Once;
 use windows::core::{PCWSTR, PROPVARIANT};
@@ -14,36 +15,43 @@ use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub struct TaskbarDecoration {
-    enabled: bool,
+    overlay_enabled: bool,
     base_hicon: Option<isize>,
+    base_state: Option<(isize, IconStatus)>,
     overlay_hicon: Option<isize>,
 }
 
 impl TaskbarDecoration {
     pub fn new() -> Self {
         Self {
-            enabled: std::env::var_os("AUTOKEY_TASKBAR_DECORATIONS").is_some(),
+            overlay_enabled: std::env::var_os("AUTOKEY_TASKBAR_DECORATIONS").is_some(),
             base_hicon: None,
+            base_state: None,
             overlay_hicon: None,
         }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn update(&mut self, is_running: bool, config_name: &str) -> bool {
-        if !self.enabled {
-            return true;
-        }
+    pub fn update(&mut self, status: IconStatus, config_name: &str) -> bool {
         let Some(hwnd) = crate::window::find_own_hwnd() else {
             return false;
         };
-        let base_ok = update_base_icon(hwnd, is_running, &mut self.base_hicon);
+        self.update_window(hwnd, status, config_name)
+    }
+
+    fn update_window(&mut self, hwnd: isize, status: IconStatus, config_name: &str) -> bool {
+        if self.base_state != Some((hwnd, status)) {
+            if !update_base_icon(hwnd, status, &mut self.base_hicon) {
+                return false;
+            }
+            self.base_state = Some((hwnd, status));
+        }
+        if !self.overlay_enabled {
+            return true;
+        }
         let overlay_ok =
-            update_overlay_icon(hwnd, is_running, config_name, &mut self.overlay_hicon);
-        let relaunch_ok = update_relaunch_icon_resource(hwnd, is_running, config_name);
-        base_ok && overlay_ok && relaunch_ok
+            update_overlay_icon(hwnd, status.running, config_name, &mut self.overlay_hicon);
+        let relaunch_ok = update_relaunch_icon_resource(hwnd, status, config_name);
+        overlay_ok && relaunch_ok
     }
 }
 
@@ -60,9 +68,9 @@ impl Drop for TaskbarDecoration {
     }
 }
 
-fn create_hicon(is_running: bool) -> Option<isize> {
+fn create_hicon(status: IconStatus) -> Option<isize> {
     const SIZE: u32 = crate::icon::ICON_SIZE as u32;
-    let rgba = crate::icon::render_icon_rgba_unbadged(is_running);
+    let rgba = crate::icon::render_icon_rgba_unbadged(status);
     create_hicon_from_rgba(SIZE, &rgba)
 }
 
@@ -141,8 +149,8 @@ pub(crate) fn create_hicon_from_rgba(size: u32, rgba: &[u8]) -> Option<isize> {
     }
 }
 
-fn update_base_icon(hwnd: isize, running: bool, old_icon: &mut Option<isize>) -> bool {
-    let Some(icon) = create_hicon(running) else {
+fn update_base_icon(hwnd: isize, status: IconStatus, old_icon: &mut Option<isize>) -> bool {
+    let Some(icon) = create_hicon(status) else {
         return false;
     };
     unsafe {
@@ -196,15 +204,25 @@ fn update_overlay_icon(
     }
 }
 
-fn update_relaunch_icon_resource(hwnd: isize, running: bool, config_name: &str) -> bool {
+fn update_relaunch_icon_resource(hwnd: isize, icon_status: IconStatus, config_name: &str) -> bool {
     let badge = crate::icon::config_badge_text(config_name);
-    let status = if running { "running" } else { "stopped" };
-    let path = crate::config::app_directory().join(format!("taskbar-{status}-{badge}.ico"));
+    let status = if icon_status.running {
+        "running"
+    } else {
+        "stopped"
+    };
+    let palette = if icon_status.repeat_enabled {
+        ""
+    } else {
+        "-repeat-off"
+    };
+    let path =
+        crate::config::app_directory().join(format!("taskbar-{status}-{badge}{palette}.ico"));
     let Some(parent) = path.parent() else {
         return false;
     };
     if fs::create_dir_all(parent).is_err()
-        || fs::write(&path, crate::icon::render_icon_ico_unbadged(running)).is_err()
+        || fs::write(&path, crate::icon::render_icon_ico_unbadged(icon_status)).is_err()
     {
         return false;
     }
@@ -231,4 +249,35 @@ fn replace_icon(slot: &mut Option<isize>, icon: isize) {
             let _ = DestroyIcon(HICON(old as *mut _));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn changing_repeat_palette_updates_both_native_window_icons() {
+    let mut taskbar = TaskbarDecoration {
+        overlay_enabled: false,
+        base_hicon: None,
+        base_state: None,
+        overlay_hicon: None,
+    };
+    let window = crate::input::tests::HiddenWindow::create(HWND::default());
+    let update = |icons: &mut TaskbarDecoration, repeat_enabled| {
+        assert!(icons.update_window(
+            window.0 .0 as isize,
+            IconStatus {
+                running: true,
+                repeat_enabled,
+            },
+            "config12",
+        ));
+        let handle = icons.base_hicon.unwrap();
+        for size in [ICON_SMALL, ICON_BIG] {
+            let actual =
+                unsafe { SendMessageW(window.0, WM_GETICON, WPARAM(size as usize), LPARAM(0)) };
+            assert_eq!(actual.0, handle);
+        }
+        handle
+    };
+    let blue = update(&mut taskbar, true);
+    assert_ne!(update(&mut taskbar, false), blue);
 }

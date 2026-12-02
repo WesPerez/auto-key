@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 #[cfg(test)]
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
@@ -18,13 +18,17 @@ use windows::Win32::Storage::FileSystem::{
 pub const KEY_SLOT_COUNT: usize = 20;
 pub const MIN_DELAY_MS: u32 = 20;
 pub const MAX_DELAY_MS: u32 = 3_600_000;
+pub const MAX_COMBO_KEYS: usize = 8;
+const DEFAULT_RAPID_INTERVAL_MS: u32 = 20;
 pub const DEFAULT_CONFIG_NAME: &str = "默认";
+const DEFAULT_WINDOW_WIDTH: f32 = 960.0;
 pub const MIN_WINDOW_WIDTH: f32 = 880.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 470.0;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyConfig {
+    pub rapid_fire: bool,
     #[serde(alias = "IsEnabled")]
     pub enabled: bool,
     #[serde(alias = "KeyCode")]
@@ -35,18 +39,63 @@ pub struct KeyConfig {
     pub base_delay: u32,
     #[serde(alias = "RandomDelay")]
     pub random_range: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub combo_prefix: Vec<u16>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub combo_min_interval_ms: BTreeMap<u16, u32>,
 }
 
 impl Default for KeyConfig {
     fn default() -> Self {
         Self {
+            rapid_fire: false,
             enabled: false,
             vk_code: 0,
             key_name: "未设置".to_owned(),
             base_delay: 1000,
             random_range: 100,
+            combo_prefix: Vec::new(),
+            combo_min_interval_ms: BTreeMap::new(),
         }
     }
+}
+
+impl KeyConfig {
+    pub fn sanitize_combo(&mut self) {
+        if self.vk_code == 0 {
+            self.combo_prefix.clear();
+            self.combo_min_interval_ms.clear();
+            return;
+        }
+        let mut seen = [false; 256];
+        let mut count = 0;
+        self.combo_prefix.retain(|&key| {
+            if key == self.vk_code
+                || !supported_combo_key(key)
+                || count == MAX_COMBO_KEYS
+                || std::mem::replace(&mut seen[usize::from(key)], true)
+            {
+                return false;
+            }
+            count += 1;
+            true
+        });
+        if self.combo_prefix.is_empty() {
+            self.combo_min_interval_ms.clear();
+        } else {
+            self.combo_min_interval_ms.retain(|&key, interval| {
+                *interval = (*interval).min(MAX_DELAY_MS);
+                *interval > 0 && (key == self.vk_code || self.combo_prefix.contains(&key))
+            });
+        }
+    }
+}
+
+pub fn supported_combo_key(key: u16) -> bool {
+    matches!(key,
+        0x08 | 0x09 | 0x0D | 0x1B | 0x20..=0x28 | 0x2D | 0x2E |
+        0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0x70..=0x87 |
+        0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +107,7 @@ pub struct Config {
     pub independent_loop: bool,
     #[serde(alias = "GlobalRandomDelay")]
     pub global_random_delay: u32,
+    pub rapid_interval_ms: u32,
     pub max_loops: i32,
     #[serde(
         alias = "anti_pattern_level",
@@ -78,6 +128,7 @@ impl Default for Config {
             keys,
             independent_loop: true,
             global_random_delay: 100,
+            rapid_interval_ms: DEFAULT_RAPID_INTERVAL_MS,
             max_loops: -1,
             timing_variation_level: 2,
         }
@@ -122,7 +173,7 @@ impl Default for AppPreferences {
             selected_config: DEFAULT_CONFIG_NAME.to_owned(),
             window_x: f32::NAN,
             window_y: f32::NAN,
-            window_width: 1040.0,
+            window_width: DEFAULT_WINDOW_WIDTH,
             window_height: 700.0,
         }
     }
@@ -138,7 +189,7 @@ impl AppPreferences {
             self.window_y = f32::NAN;
         }
         if !self.window_width.is_finite() {
-            self.window_width = 1040.0;
+            self.window_width = DEFAULT_WINDOW_WIDTH;
         }
         if !self.window_height.is_finite() {
             self.window_height = 700.0;
@@ -192,9 +243,11 @@ impl Config {
             }
             key.base_delay = key.base_delay.clamp(MIN_DELAY_MS, MAX_DELAY_MS);
             key.random_range = key.random_range.min(MAX_DELAY_MS);
+            key.sanitize_combo();
         }
 
         self.global_random_delay = self.global_random_delay.min(MAX_DELAY_MS);
+        self.rapid_interval_ms = self.rapid_interval_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS);
         self.max_loops = self.max_loops.clamp(-1, 1_000_000);
         self.timing_variation_level = self.timing_variation_level.min(2);
     }
@@ -208,10 +261,7 @@ impl Config {
             return Some("请至少设置并启用一个按键".to_owned());
         }
 
-        self.keys.iter().enumerate().find_map(|(index, key)| {
-            (key.enabled && !(1..=254).contains(&key.vk_code))
-                .then(|| format!("第 {} 行已启用，但尚未设置按键", index + 1))
-        })
+        None
     }
 }
 
@@ -439,6 +489,7 @@ fn read_config_file(path: &Path) -> Result<Config> {
             keys: legacy.keys,
             independent_loop: legacy.independent_loop,
             global_random_delay: legacy.global_random_delay,
+            rapid_interval_ms: DEFAULT_RAPID_INTERVAL_MS,
             max_loops: parse_legacy_loop_mode(&legacy.loop_mode),
             timing_variation_level: legacy.timing_variation_level,
         }
@@ -645,13 +696,17 @@ mod tests {
     fn sanitizes_invalid_values_without_disabling_rows() {
         let mut config = Config {
             keys: vec![KeyConfig {
+                rapid_fire: false,
                 enabled: true,
                 vk_code: 0,
                 key_name: "  ".to_owned(),
                 base_delay: 1,
                 random_range: u32::MAX,
+                combo_prefix: vec![0x41],
+                combo_min_interval_ms: BTreeMap::from([(0x41, 20_000)]),
             }],
             global_random_delay: u32::MAX,
+            rapid_interval_ms: u32::MAX,
             max_loops: i32::MAX,
             timing_variation_level: 9,
             independent_loop: true,
@@ -663,8 +718,22 @@ mod tests {
         assert!(config.keys[0].enabled);
         assert_eq!(config.keys[0].base_delay, MIN_DELAY_MS);
         assert_eq!(config.keys[0].random_range, MAX_DELAY_MS);
+        assert_eq!(config.rapid_interval_ms, MAX_DELAY_MS);
+        assert!(config.keys[0].combo_prefix.is_empty());
+        assert!(config.keys[0].combo_min_interval_ms.is_empty());
         assert_eq!(config.timing_variation_level, 2);
         assert_eq!(config.max_loops, 1_000_000);
+        assert!(config.validation_error().is_some());
+    }
+
+    #[test]
+    fn one_configured_trigger_can_start_with_the_remaining_default_rows_empty() {
+        let mut config = Config::default();
+        assert!(config.validation_error().is_some());
+        config.keys[0].vk_code = b'S'.into();
+        config.keys[0].combo_prefix = vec![65, 68, 71];
+        assert!(config.validation_error().is_none());
+        config.keys[0].enabled = false;
         assert!(config.validation_error().is_some());
     }
 
@@ -675,34 +744,71 @@ mod tests {
             ..Config::default()
         };
         original.keys[11] = KeyConfig {
+            rapid_fire: false,
             enabled: true,
             vk_code: 0x7B,
             key_name: "F12".to_owned(),
             base_delay: 2350,
             random_range: 123,
+            combo_prefix: vec![],
+            combo_min_interval_ms: BTreeMap::new(),
         };
-        let mut expanded: Config =
-            serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
+        let mut old_file = serde_json::to_value(&original).unwrap();
+        let fields = old_file.as_object_mut().unwrap();
+        fields.remove("rapid_interval_ms");
+        for key in old_file["keys"].as_array_mut().unwrap() {
+            key.as_object_mut().unwrap().remove("rapid_fire");
+        }
+        let mut expanded: Config = serde_json::from_value(old_file).unwrap();
         expanded.sanitize();
 
         assert_eq!(expanded.keys.len(), 20);
+        assert_eq!(expanded.rapid_interval_ms, DEFAULT_RAPID_INTERVAL_MS);
         assert_eq!(&expanded.keys[..12], original.keys.as_slice());
         assert!(expanded.keys[12..]
             .iter()
             .all(|slot| *slot == KeyConfig::default()));
 
         expanded.keys[19] = KeyConfig {
+            rapid_fire: true,
             enabled: true,
             vk_code: 0x87,
             key_name: "F24".to_owned(),
             base_delay: 3500,
             random_range: 55,
+            combo_prefix: vec![0x41, 0x44, 0x47],
+            combo_min_interval_ms: BTreeMap::from([(0x47, 20_000), (0x87, 500)]),
         };
-        let mut restored: Config =
-            serde_json::from_str(&serde_json::to_string(&expanded).unwrap()).unwrap();
+        expanded.rapid_interval_ms = 37;
+        let mut previous_file = serde_json::to_value(&expanded).unwrap();
+        previous_file["combo_gap_min_ms"] = 8.into();
+        previous_file["combo_gap_max_ms"] = 19.into();
+        let mut restored: Config = serde_json::from_value(previous_file).unwrap();
         restored.sanitize();
         assert_eq!(restored.keys, expanded.keys);
+        assert_eq!(restored.rapid_interval_ms, 37);
         assert!(restored.validation_error().is_none());
+    }
+
+    #[test]
+    fn cleans_combo_prefix_preserving_order() {
+        let mut key = KeyConfig {
+            vk_code: 0x53,
+            combo_prefix: vec![0x41, 0x53, 0x44, 0, 0x47, 0x41, 0x11, 256, 0x87],
+            combo_min_interval_ms: BTreeMap::from([
+                (0x41, 0),
+                (0x47, 20_000),
+                (0x53, u32::MAX),
+                (0x5A, 5_000),
+            ]),
+            ..KeyConfig::default()
+        };
+        key.sanitize_combo();
+        assert_eq!(key.combo_prefix, [0x41, 0x44, 0x47, 0x87]);
+        assert_eq!(
+            key.combo_min_interval_ms,
+            BTreeMap::from([(0x47, 20_000), (0x53, MAX_DELAY_MS)])
+        );
     }
 
     #[test]
@@ -731,7 +837,7 @@ mod tests {
         };
         preferences.sanitize();
         assert_eq!(preferences.selected_config, "demo_");
-        assert_eq!(preferences.window_width, 1040.0);
+        assert_eq!(preferences.window_width, DEFAULT_WINDOW_WIDTH);
         assert_eq!(preferences.window_height, MIN_WINDOW_HEIGHT);
     }
 }

@@ -29,6 +29,19 @@ pub struct ProfileHandle {
 }
 
 impl ProfileHandle {
+    #[cfg(test)]
+    pub(crate) fn for_layout_test(name: &str) -> Self {
+        let (sender, _) = mpsc::channel();
+        Self {
+            sender,
+            edit_gate: Arc::new(Mutex::new(())),
+            revision: Arc::new(AtomicU64::new(0)),
+            names: Arc::new(RwLock::new(vec![name.to_owned()])),
+            autosave_pending: Arc::new(AtomicBool::new(false)),
+            context: Arc::new(OnceLock::new()),
+        }
+    }
+
     pub fn request_next(&self) -> bool {
         self.sender.send(ProfileCommand::Next).is_ok()
     }
@@ -239,6 +252,7 @@ impl Store {
         *configuration = next;
         preferences.selected_config = name.to_owned();
         shared.revision.fetch_add(1, Ordering::Release);
+        crate::resident::profile_changed();
         Ok(preferences.clone())
     }
 
