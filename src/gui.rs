@@ -996,27 +996,6 @@ impl AutoKeyApp {
         preferences.sanitize();
     }
 
-    fn process_focused_window_hotkeys(&self, ctx: &egui::Context) {
-        if GlobalHooks::profile_shortcut_available() || self.key_capture.active_slot().is_some() {
-            return;
-        }
-        let pressed = ctx.input(|input| {
-            input.focused
-                && input.events.iter().any(|event| {
-                    matches!(event, egui::Event::Key {
-                    key: egui::Key::Z,
-                    modifiers,
-                    pressed: true,
-                    repeat: false,
-                    ..
-                } if modifiers.ctrl && !modifiers.alt && !modifiers.shift)
-                })
-        });
-        if pressed {
-            self.profiles.request_next();
-        }
-    }
-
     fn render_header(&mut self, ctx: &egui::Context) {
         let short = ctx.screen_rect().height() < 590.0;
         egui::TopBottomPanel::top("header")
@@ -1897,7 +1876,6 @@ impl eframe::App for AutoKeyApp {
         }
 
         self.key_capture.update(&self.config);
-        self.process_focused_window_hotkeys(ctx);
 
         // Poll tray events for autostart toggle only.
         // Exit and Show events are handled by the TrayExitWatcher background thread,

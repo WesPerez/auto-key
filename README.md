@@ -68,6 +68,9 @@ dist\AutoKeyRust.exe
 
 `Ctrl+Z` 会按配置列表顺序切换到下一个配置。该快捷键当前为固定行为，不在界面中配置。
 
+三组组合键由 Windows 注册为全局热键，注册失败的组合键由键盘钩子识别。左 Alt 由同一模块识别单按。
+快捷键在前台、后台和托盘状态下接收本地或远程软件送到 Windows 的键盘事件。
+
 ### 开机自启
 
 - 普通权限运行时，程序使用当前用户 Startup 文件夹中的 `AutoKey-Rust.lnk`。
@@ -85,9 +88,11 @@ dist\AutoKeyRust.exe
 %APPDATA%\AutoKey-Rust\logs\app.log
 ```
 
-排查左 Alt 时可以按发生时间查看 `app.log`。正常单按会有 `left_alt: press=received`、
+排查左 Alt 时可以按发生时间查看 `app.log`。正常单按会有 `left_alt: press=received` 或
+`press=injected_received`，然后是
 `release=accepted` 和 `run_command: source=left_alt result=started`（正在运行时则是
-`stop_requested`）。`other_input` 表示检测到组合输入，`injected_ignored` 表示忽略了软件注入的左 Alt，
+`stop_requested`）。`other_input` 表示检测到组合输入，`missing_down` 表示没有收到对应的按下，
+`source_changed` 表示按下和松开的软件注入标记不同，
 `foreground_changed` 表示切换到了不同进程的窗口（无法确认进程时按窗口句柄判断）。
 同一进程内切换窗口可以完成单按。没有前台窗口时仍会取消。
 点击「启动」的记录为 `source=button`；`no_binding`、`invalid_slots` 等结果表示命令已收到但未开始自动调度。
@@ -105,7 +110,7 @@ dist\AutoKeyRust.exe
 
 ## 输入与安全边界
 
-本项目的自动按键只通过 `PostMessage` 投递给已绑定窗口，不向任意前台窗口发送主按键。后台 keydown 的 `lParam` 保留随机扰动，keyup 保持标准语义；配置的延迟与按压时长行为继续生效。钩子观察真实左 Alt 手势，不修改 Windows 收到的 Alt 事件，因此前台应用仍可把单按 Alt 用作菜单键。
+本项目的自动按键只通过 `PostMessage` 投递给已绑定窗口，不向任意前台窗口发送主按键。后台 keydown 的 `lParam` 保留随机扰动，keyup 保持标准语义；配置的延迟与按压时长行为继续生效。钩子识别本地和软件注入的单按左 Alt 手势，并将 Alt 事件交给 Windows，前台应用仍可把单按 Alt 用作菜单键。
 
 当前源码还包含部分运行时标识扰动，例如编译期字符串异或、随机线程名、启动时调试器/分析工具标志检测；这些是当前实现状态，不代表能够规避目标软件、安全软件或系统级检测。
 

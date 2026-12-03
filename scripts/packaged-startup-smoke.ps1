@@ -2,7 +2,8 @@ param(
     [string]$ExePath = "",
     [int]$StartupWaitSeconds = 18,
     [int]$HiddenSoakSeconds = 35,
-    [switch]$LifecycleOnly
+    [switch]$LifecycleOnly,
+    [switch]$SkipProfileHotkey
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,12 +27,15 @@ public static class AutoKeyWindowProbe {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr menu, uint command, uint flags);
     public static bool AutostartChecked(long menu, uint command) { uint state = GetMenuState(new IntPtr(menu), command, 0); return state != uint.MaxValue && (state & 8) != 0; }
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr CreateWindowEx(uint exStyle, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int x, y; }
     [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTUNION data; }
     [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public KEYBDINPUT key; [FieldOffset(0)] public MOUSEINPUT mouse; }
     [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk, scan; public uint flags, time; public UIntPtr extra; }
@@ -40,28 +44,36 @@ public static class AutoKeyWindowProbe {
     static IntPtr probe, previousForeground;
 
     public static void BeginKeyboardProbe() {
-        foreach (int key in new int[] { 0x10, 0x11, 0x12, 0x5B, 0x5C, 0x5A })
-            if ((GetAsyncKeyState(key) & 0x8000) != 0) throw new Exception("Release modifiers and Z before running the smoke test");
+        foreach (int key in new int[] { 0x10, 0x11, 0x12, 0x20, 0x5B, 0x5C, 0x5A })
+            if ((GetAsyncKeyState(key) & 0x8000) != 0) throw new Exception("Release shortcut keys before running the smoke test");
         previousForeground = GetForegroundWindow();
-        probe = CreateWindowEx(0, "STATIC", "AutoKey isolated keyboard verification", 0x10CF0000, 0, 0, 340, 100, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        POINT cursor;
+        if (!GetCursorPos(out cursor)) throw new Exception("Cannot read the pointer position");
+        probe = CreateWindowEx(0, "STATIC", "AutoKey isolated keyboard verification", 0x10CF0000, cursor.x - 170, cursor.y - 50, 340, 100, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (probe == IntPtr.Zero || !SetForegroundWindow(probe) || GetForegroundWindow() != probe)
             throw new Exception("Cannot focus the isolated keyboard target");
     }
     static INPUT Key(ushort key, bool up) { return new INPUT { type=1, data=new INPUTUNION { key=new KEYBDINPUT { vk=key, flags=up ? 2u : 0u } } }; }
-    public static void CtrlZ(int presses, int repeats) {
+    public static void Shortcut(ushort[] modifiers, ushort key, int presses, int repeats) {
         if (GetForegroundWindow() != probe) throw new Exception("Keyboard target lost focus; input cancelled");
-        var inputs = new List<INPUT>();
-        inputs.Add(Key(0xA2, false));
-        for (int i=0; i<presses; i++) {
-            inputs.Add(Key(0x5A, false));
-            for (int r=0; r<repeats; r++) inputs.Add(Key(0x5A, false));
-            inputs.Add(Key(0x5A, true));
+        if (key == 0x20) {
+            POINT cursor;
+            if (!GetCursorPos(out cursor) || WindowFromPoint(cursor) != probe)
+                throw new Exception("Pointer left the isolated binding target; input cancelled");
         }
-        inputs.Add(Key(0xA2, true));
+        var inputs = new List<INPUT>();
+        foreach (ushort modifier in modifiers) inputs.Add(Key(modifier, false));
+        for (int i=0; i<presses; i++) {
+            inputs.Add(Key(key, false));
+            for (int r=0; r<repeats; r++) inputs.Add(Key(key, false));
+            inputs.Add(Key(key, true));
+        }
+        for (int i=modifiers.Length - 1; i>=0; i--) inputs.Add(Key(modifiers[i], true));
         var batch = inputs.ToArray();
         if (SendInput((uint)batch.Length, batch, Marshal.SizeOf(typeof(INPUT))) != batch.Length)
             throw new Exception("SendInput failed: " + Marshal.GetLastWin32Error());
     }
+    public static void CtrlZ(int presses, int repeats) { Shortcut(new ushort[] { 0xA2 }, 0x5A, presses, repeats); }
     public static void EndKeyboardProbe() {
         if (probe == IntPtr.Zero) return;
         if (GetForegroundWindow() == probe) SetForegroundWindow(previousForeground);
@@ -178,8 +190,15 @@ try {
         }).Count -eq 0
     } $StartupWaitSeconds
 
-    if (-not $LifecycleOnly -and -not (Get-Content -LiteralPath $appLog -Raw).Contains("Ctrl+Z registered with MOD_NOREPEAT")) {
-        throw "Ctrl+Z system registration failed; refusing to inject input"
+    if (-not $LifecycleOnly) {
+        $registeredLog = Get-Content -LiteralPath $appLog -Raw
+        $shortcuts = @('Ctrl+Shift+Z', 'Ctrl+Alt+Space')
+        if (-not $SkipProfileHotkey) { $shortcuts += 'Ctrl+Z' }
+        foreach ($label in $shortcuts) {
+            if (-not $registeredLog.Contains("$label registered with MOD_NOREPEAT")) {
+                throw "$label system registration failed; refusing to inject input"
+            }
+        }
     }
     $menuInfo = [regex]::Match((Get-Content -LiteralPath $appLog -Raw), 'menu=(\d+) autostart_command=(\d+)')
     if (-not $menuInfo.Success) { throw "native autostart menu diagnostics missing" }
@@ -195,8 +214,33 @@ try {
     function Get-SwitchCount {
         @((Get-Content -LiteralPath $appLog) | Where-Object { $_ -match 'profile_switch: selected=' }).Count
     }
+    function Get-ShortcutLogCount([string]$Text) {
+        [regex]::Matches((Get-Content -LiteralPath $appLog -Raw), [regex]::Escape($Text)).Count
+    }
     $firstSwitchMs = $null
     if (-not $LifecycleOnly) {
+        [AutoKeyWindowProbe]::BeginKeyboardProbe()
+        [AutoKeyWindowProbe]::Shortcut([ushort[]]@(0xA2, 0xA0), 0x5A, 1, 8)
+        [AutoKeyWindowProbe]::Shortcut([ushort[]]@(0xA2, 0xA4), 0x20, 1, 8)
+        Wait-Until 'global Ctrl+Shift+Z and Ctrl+Alt+Space' {
+            (Get-ShortcutLogCount 'Ctrl+Shift+Z toggled repeat') -eq 1 -and
+            (Get-ShortcutLogCount 'window_binding: gesture=accepted') -eq 1
+        } 4
+        [AutoKeyWindowProbe]::Shortcut([ushort[]]@(0xA4), 0x46, 1, 0)
+        [AutoKeyWindowProbe]::Shortcut([ushort[]]@(), 0xA4, 1, 4)
+        Wait-Until 'injected solo Alt and cancelled Alt chord' {
+            (Get-ShortcutLogCount 'left_alt: release=accepted') -eq 1 -and
+            (Get-ShortcutLogCount 'left_alt: release=other_input') -ge 1 -and
+            (Get-ShortcutLogCount 'run_command: source=left_alt') -eq 1
+        } 4
+        if ((Get-ShortcutLogCount 'Ctrl+Shift+Z toggled repeat') -ne 1 -or
+            (Get-ShortcutLogCount 'window_binding: gesture=accepted') -ne 1 -or
+            (Get-SwitchCount) -ne 0) {
+            throw 'A held chord fired more than once or selected the wrong action'
+        }
+        [AutoKeyWindowProbe]::EndKeyboardProbe()
+    }
+    if (-not $LifecycleOnly -and -not $SkipProfileHotkey) {
         [AutoKeyWindowProbe]::BeginKeyboardProbe()
         $switchTimer = [Diagnostics.Stopwatch]::StartNew()
         [AutoKeyWindowProbe]::CtrlZ(1, 0)
@@ -255,7 +299,7 @@ try {
         (Get-Process -Id $firstPid -ErrorAction SilentlyContinue) -and
         @([AutoKeyWindowProbe]::VisibleWindowsForProcess($firstPid) | Where-Object { ($_.Split('|',2)[1]).Length -gt 0 }).Count -eq 0
     } $StartupWaitSeconds
-    if (-not $LifecycleOnly) {
+    if (-not $LifecycleOnly -and -not $SkipProfileHotkey) {
         [AutoKeyWindowProbe]::BeginKeyboardProbe()
         [AutoKeyWindowProbe]::CtrlZ(1, 0)
         Wait-Until "Ctrl+Z after closing to tray" { (Get-SwitchCount) -eq 23 } 3
@@ -279,10 +323,11 @@ try {
         AutostartMainWindowHidden = $true
         SecondInstanceExitCode = $second.ExitCode
         FirstInstanceWakeVisible = $true
-        HiddenCtrlZSwitches = if ($LifecycleOnly) { 'Not tested' } else { 23 }
+        HiddenCtrlZSwitches = if ($LifecycleOnly -or $SkipProfileHotkey) { 'Not tested' } else { 23 }
+        HiddenInjectedShortcuts = if ($LifecycleOnly) { 'Not tested' } else { $true }
         HeldKeyRepeatSuppressed = if ($LifecycleOnly) { 'Not tested' } else { $true }
         FirstHiddenSwitchMs = $firstSwitchMs
-        CloseToTrayHotkeyWorks = if ($LifecycleOnly) { 'Not tested' } else { $true }
+        CloseToTrayHotkeyWorks = if ($LifecycleOnly -or $SkipProfileHotkey) { 'Not tested' } else { $true }
         HiddenTrayExitClean = $true
         HiddenAutostartMenuChecked = $true
         HiddenSoakSeconds = $HiddenSoakSeconds

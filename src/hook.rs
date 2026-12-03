@@ -1,5 +1,5 @@
-use crate::hotkey::{is_modifier, normalize_vk, VK_ALT, VK_CONTROL};
-use crate::key_capture::recording_in;
+use crate::hotkey::is_modifier;
+use crate::key_capture::{recording_in, RECORD_SHORTCUT_KEY_MESSAGE};
 use crate::profiles::ProfileHandle;
 use crate::{window, AppCommand};
 use anyhow::{anyhow, Result};
@@ -12,11 +12,11 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const NEXT_CONFIG_HOTKEY_ID: i32 = 1;
 const RIGHT_DRAG_THRESHOLD_SQUARED: i64 = 64;
 // Longer than the configured Windows repeat delay and rate. If we miss a
 // release, do not keep treating all future presses as repeats indefinitely.
@@ -29,7 +29,55 @@ const VK_Z: u16 = 0x5A;
 
 static KEYBOARD_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static MOUSE_AVAILABLE: AtomicBool = AtomicBool::new(false);
-static NATIVE_CONFIG_HOTKEY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+enum ChordAction {
+    NextProfile = 1,
+    ToggleRepeat,
+    BindWindow,
+}
+
+struct Chord {
+    action: ChordAction,
+    key: u16,
+    modifiers: HOT_KEY_MODIFIERS,
+    name: &'static str,
+}
+
+const CHORDS: [Chord; 3] = [
+    Chord {
+        action: ChordAction::NextProfile,
+        key: VK_Z,
+        modifiers: MOD_CONTROL,
+        name: "Ctrl+Z",
+    },
+    Chord {
+        action: ChordAction::ToggleRepeat,
+        key: VK_Z,
+        modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
+        name: "Ctrl+Shift+Z",
+    },
+    Chord {
+        action: ChordAction::BindWindow,
+        key: VK_SPACE,
+        modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+        name: "Ctrl+Alt+Space",
+    },
+];
+
+impl ChordAction {
+    fn bit(self) -> u8 {
+        1 << (self as u8 - 1)
+    }
+}
+
+fn matching_chord(key: u16, modifiers: HOT_KEY_MODIFIERS) -> Option<ChordAction> {
+    CHORDS
+        .iter()
+        .find(|chord| chord.key == key && chord.modifiers == modifiers)
+        .map(|chord| chord.action)
+}
 
 thread_local! {
     // Low level hooks are delivered on the thread which installed them.
@@ -37,29 +85,46 @@ thread_local! {
 }
 
 struct HookState {
-    profiles: ProfileHandle,
     bound_window: Arc<window::WindowBinding>,
     actions: Sender<HookAction>,
     input: KeyboardState,
+    registered_chords: u8,
     right_drag: Option<POINT>,
 }
 
 enum HookAction {
     Bind(Option<isize>),
+    NextProfile,
     Toggle,
+    ToggleRepeat,
 }
 
 impl HookAction {
     // Binding and the next Alt release are observed by one hook thread. Keep
     // that order through validation, the binding change and the subsequent Toggle.
-    fn dispatch(self, commands: &Sender<AppCommand>, bind: impl FnOnce(Option<isize>) -> bool) {
+    fn dispatch(
+        self,
+        commands: &Sender<AppCommand>,
+        next_profile: impl FnOnce(),
+        bind: impl FnOnce(Option<isize>) -> bool,
+    ) {
         let command = match self {
+            Self::NextProfile => {
+                next_profile();
+                return;
+            }
             Self::Toggle => {
                 crate::alt_diagnostics::record("release=accepted");
                 AppCommand::ToggleRunning
             }
             Self::Bind(candidate) if bind(candidate) => AppCommand::BindingChanged,
             Self::Bind(_) => return,
+            Self::ToggleRepeat => {
+                crate::resident::toggle_master();
+                crate::logging::log_event("global_hooks", "Ctrl+Shift+Z toggled repeat");
+                window::wake_own_main_window();
+                return;
+            }
         };
         if commands.send(command).is_err() && command == AppCommand::ToggleRunning {
             crate::alt_diagnostics::record("engine=unavailable");
@@ -74,8 +139,12 @@ struct KeyboardState {
     suppressed: Vec<SuppressedKey>,
     pressed: Vec<u16>,
     combo_held: Vec<(u16, u64)>,
-    repeat_shortcut_held: bool,
-    alt: Option<Result<Foreground, AltSkip>>,
+    alt: Option<AltPress>,
+}
+
+struct AltPress {
+    injected: bool,
+    start: Result<Foreground, AltSkip>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +178,7 @@ enum AltSkip {
     NoForeground,
     ForegroundChanged,
     MissingDown,
+    SourceChanged,
 }
 
 impl AltSkip {
@@ -119,13 +189,14 @@ impl AltSkip {
             Self::NoForeground => "release=no_foreground",
             Self::ForegroundChanged => "release=foreground_changed",
             Self::MissingDown => "release=missing_down",
+            Self::SourceChanged => "release=source_changed",
         }
     }
 }
 
 struct SuppressedKey {
     key: u16,
-    foreground: isize,
+    injected: bool,
     timestamp: u32,
 }
 
@@ -135,51 +206,29 @@ impl KeyboardState {
         Some(self.combo_held.swap_remove(pos).1)
     }
 
-    fn repeat_shortcut_down(
-        &mut self,
-        key: u16,
-        first_press: bool,
-        chord: impl FnOnce() -> bool,
-        toggle: impl FnOnce(),
-    ) -> bool {
-        if key != VK_Z {
-            return false;
-        }
-        if self.repeat_shortcut_held {
-            return true;
-        }
-        if first_press && chord() {
-            self.repeat_shortcut_held = true;
-            toggle();
-            return true;
-        }
-        false
-    }
-
-    fn repeat_shortcut_up(&mut self, key: u16) -> bool {
-        key == VK_Z && std::mem::take(&mut self.repeat_shortcut_held)
-    }
-
     fn cancel_alt(&mut self) {
-        if matches!(self.alt, Some(Ok(_))) {
-            self.alt = Some(Err(AltSkip::Chord));
+        if let Some(press) = self.alt.as_mut().filter(|press| press.start.is_ok()) {
+            press.start = Err(AltSkip::Chord);
         }
     }
 
-    fn alt_down(&mut self, first_press: bool, other_input_down: bool, foreground: Foreground) {
-        if first_press {
-            self.alt = Some(if other_input_down {
-                Err(AltSkip::Chord)
-            } else if foreground.hwnd == 0 {
-                Err(AltSkip::NoForeground)
-            } else {
-                Ok(foreground)
-            });
-        }
+    fn alt_down(&mut self, injected: bool, other_input_down: bool, foreground: Foreground) {
+        let start = if other_input_down {
+            Err(AltSkip::Chord)
+        } else if foreground.hwnd == 0 {
+            Err(AltSkip::NoForeground)
+        } else {
+            Ok(foreground)
+        };
+        self.alt = Some(AltPress { injected, start });
     }
 
-    fn alt_up(&mut self, foreground: Foreground) -> Result<(), AltSkip> {
-        let start = self.alt.take().unwrap_or(Err(AltSkip::MissingDown))?;
+    fn alt_up(&mut self, injected: bool, foreground: Foreground) -> Result<(), AltSkip> {
+        let press = self.alt.take().ok_or(AltSkip::MissingDown)?;
+        if press.injected != injected {
+            return Err(AltSkip::SourceChanged);
+        }
+        let start = press.start?;
         if foreground.hwnd == 0 {
             Err(AltSkip::NoForeground)
         } else if start.same_app(foreground) {
@@ -189,12 +238,14 @@ impl KeyboardState {
         }
     }
 
-    fn repeat_is_suppressed(&mut self, key: u16, foreground: isize, timestamp: u32) -> bool {
-        self.suppressed.retain(|entry| {
-            entry.foreground == foreground
-                && timestamp.wrapping_sub(entry.timestamp) < MAX_REPEAT_GAP_MS
-        });
-        if let Some(entry) = self.suppressed.iter_mut().find(|entry| entry.key == key) {
+    fn repeat_is_suppressed(&mut self, key: u16, injected: bool, timestamp: u32) -> bool {
+        self.suppressed
+            .retain(|entry| timestamp.wrapping_sub(entry.timestamp) < MAX_REPEAT_GAP_MS);
+        if let Some(entry) = self
+            .suppressed
+            .iter_mut()
+            .find(|entry| entry.key == key && entry.injected == injected)
+        {
             entry.timestamp = timestamp;
             true
         } else {
@@ -202,21 +253,15 @@ impl KeyboardState {
         }
     }
 
-    fn release(&mut self, key: u16) -> bool {
+    fn release(&mut self, key: u16, injected: bool) -> bool {
         self.pressed.retain(|pressed| *pressed != key);
         let count = self.suppressed.len();
-        self.suppressed.retain(|entry| entry.key != key);
+        self.suppressed
+            .retain(|entry| entry.key != key || entry.injected != injected);
         self.suppressed.len() != count
     }
 
-    fn other_input_down(
-        &mut self,
-        key: u16,
-        allow_ctrl: bool,
-        allow_alt: bool,
-        include_mouse: bool,
-        key_is_down: impl Fn(u16) -> bool,
-    ) -> bool {
+    fn other_input_down(&mut self, key: u16, key_is_down: impl Fn(u16) -> bool) -> bool {
         // Ordinary keys primarily come from input observed by this hook.
         // Query their current state, discarding any stale entries. Always
         // inspect both physical sides of each system modifier; the generic
@@ -236,21 +281,8 @@ impl KeyboardState {
                 0x5B,
                 0x5C,
             ])
-            .chain(
-                [0x01, 0x02, 0x04, 0x05, 0x06]
-                    .into_iter()
-                    .filter(|_| include_mouse),
-            )
-            .any(|other| {
-                if other == key {
-                    return false;
-                }
-                match normalize_vk(other) {
-                    VK_CONTROL if allow_ctrl => false,
-                    VK_ALT if allow_alt => false,
-                    _ => key_is_down(other),
-                }
-            })
+            .chain([0x01, 0x02, 0x04, 0x05, 0x06])
+            .any(|other| other != key && key_is_down(other))
     }
 }
 
@@ -270,34 +302,40 @@ impl GlobalHooks {
         // Hooks capture the candidate handle only for the binding gestures.
         // Opening the process and validating its identity belong to the
         // worker; it won't resolve the pointer to a different window later.
-        // Only completed selection gestures and accepted Alt releases enter this
-        // FIFO. A pending binding check must not drop a later Start/Stop.
+        // Keep a pending binding check ahead of the next Start/Stop.
         let (action_tx, action_rx) = mpsc::channel::<HookAction>();
         let binding_worker_window = bound_window.clone();
         let bindings = thread::Builder::new()
-            .name("window-binding".to_owned())
+            .name("shortcut-actions".to_owned())
             .spawn(move || {
                 while let Ok(action) = action_rx.recv() {
-                    action.dispatch(&command_sender, |candidate| {
-                        let result = candidate
-                            .ok_or_else(|| anyhow!("无法读取鼠标位置"))
-                            .and_then(|hwnd| binding_worker_window.bind_candidate(hwnd));
-                        match result {
-                            Ok(snapshot) => {
-                                let title = snapshot.target().title();
-                                *status.write() = if title.is_empty() {
-                                    format!("已绑定窗口 {:#x}", snapshot.target().hwnd())
-                                } else {
-                                    format!("已绑定: {title}")
-                                };
-                                true
+                    action.dispatch(
+                        &command_sender,
+                        || {
+                            profile_handle.request_next();
+                        },
+                        |candidate| {
+                            let result = candidate
+                                .ok_or_else(|| anyhow!("无法读取鼠标位置"))
+                                .and_then(|hwnd| binding_worker_window.bind_candidate(hwnd));
+                            match result {
+                                Ok(snapshot) => {
+                                    crate::logging::log_event("window_binding", "gesture=accepted");
+                                    let title = snapshot.target().title();
+                                    *status.write() = if title.is_empty() {
+                                        format!("已绑定窗口 {:#x}", snapshot.target().hwnd())
+                                    } else {
+                                        format!("已绑定: {title}")
+                                    };
+                                    true
+                                }
+                                Err(error) => {
+                                    *status.write() = format!("未更改绑定窗口: {error}");
+                                    false
+                                }
                             }
-                            Err(error) => {
-                                *status.write() = format!("未更改绑定窗口: {error}");
-                                false
-                            }
-                        }
-                    });
+                        },
+                    );
                 }
             })?;
 
@@ -307,10 +345,10 @@ impl GlobalHooks {
             .spawn(move || {
                 HOOK_STATE.with(|state| {
                     *state.borrow_mut() = Some(HookState {
-                        profiles: profile_handle,
                         bound_window,
                         actions: action_tx,
                         input: KeyboardState::default(),
+                        registered_chords: 0,
                         right_drag: None,
                     });
                 });
@@ -321,7 +359,7 @@ impl GlobalHooks {
                 let mut installed = install_hooks();
                 if installed.keyboard.is_none()
                     && installed.mouse.is_none()
-                    && !installed.profile_registered
+                    && installed.chords == 0
                 {
                     let _ = ready_tx.send(Err("无法安装全局输入快捷键"));
                 } else if ready_tx.send(Ok(thread_id)).is_ok() {
@@ -346,10 +384,8 @@ impl GlobalHooks {
                             installed = install_hooks();
                             continue;
                         }
-                        if message.message == WM_HOTKEY
-                            && message.wParam.0 == NEXT_CONFIG_HOTKEY_ID as usize
-                        {
-                            with_hook_state(|state| state.handle_native_profile_shortcut());
+                        if message.message == WM_HOTKEY {
+                            with_hook_state(|state| state.handle_native_shortcut(&message));
                         } else {
                             unsafe {
                                 let _ = TranslateMessage(&message);
@@ -394,10 +430,6 @@ impl GlobalHooks {
         KEYBOARD_AVAILABLE.load(Ordering::Acquire)
     }
 
-    pub fn profile_shortcut_available() -> bool {
-        NATIVE_CONFIG_HOTKEY.load(Ordering::Acquire) || Self::keyboard_available()
-    }
-
     pub fn mouse_available() -> bool {
         MOUSE_AVAILABLE.load(Ordering::Acquire)
     }
@@ -418,7 +450,7 @@ impl Drop for GlobalHooks {
 struct InstalledHooks {
     keyboard: Option<HHOOK>,
     mouse: Option<HHOOK>,
-    profile_registered: bool,
+    chords: u8,
 }
 
 impl Drop for InstalledHooks {
@@ -426,7 +458,6 @@ impl Drop for InstalledHooks {
         KEYBOARD_AVAILABLE.store(false, Ordering::Release);
         crate::resident::settings_changed();
         MOUSE_AVAILABLE.store(false, Ordering::Release);
-        NATIVE_CONFIG_HOTKEY.store(false, Ordering::Release);
         unsafe {
             if let Some(keyboard) = self.keyboard {
                 let _ = UnhookWindowsHookEx(keyboard);
@@ -434,16 +465,52 @@ impl Drop for InstalledHooks {
             if let Some(mouse) = self.mouse {
                 let _ = UnhookWindowsHookEx(mouse);
             }
-            if self.profile_registered {
-                let _ = UnregisterHotKey(None, NEXT_CONFIG_HOTKEY_ID);
+            for chord in &CHORDS {
+                if self.chords & chord.action.bit() != 0 {
+                    let _ = UnregisterHotKey(None, chord.action as i32);
+                }
             }
         }
     }
 }
 
+fn register_chords(keyboard_available: bool) -> u8 {
+    let mut registered = 0;
+    for chord in &CHORDS {
+        let result = unsafe {
+            RegisterHotKey(
+                None,
+                chord.action as i32,
+                chord.modifiers | MOD_NOREPEAT,
+                u32::from(chord.key),
+            )
+        };
+        match result {
+            Ok(()) => {
+                registered |= chord.action.bit();
+                crate::logging::log_event(
+                    "global_hooks",
+                    &format!("{} registered with MOD_NOREPEAT", chord.name),
+                );
+            }
+            Err(error) => {
+                crate::logging::log_error("register_hotkey", &format!("{}: {error}", chord.name));
+                if keyboard_available {
+                    crate::logging::log_event(
+                        "global_hooks",
+                        &format!("{} uses keyboard hook fallback", chord.name),
+                    );
+                }
+            }
+        }
+    }
+    registered
+}
+
 fn install_hooks() -> InstalledHooks {
     with_hook_state(|state| {
         state.input = KeyboardState::default();
+        state.registered_chords = 0;
         state.right_drag = None;
     });
     let (keyboard, mouse) = unsafe {
@@ -462,26 +529,7 @@ fn install_hooks() -> InstalledHooks {
             }
         }
     };
-    let profile_registered = match unsafe {
-        RegisterHotKey(
-            None,
-            NEXT_CONFIG_HOTKEY_ID,
-            MOD_CONTROL | MOD_NOREPEAT,
-            u32::from(VK_Z),
-        )
-    } {
-        Ok(()) => {
-            crate::logging::log_event("global_hooks", "Ctrl+Z registered with MOD_NOREPEAT");
-            true
-        }
-        Err(error) => {
-            crate::logging::log_error("register_ctrl_z", &error);
-            if keyboard.is_some() {
-                crate::logging::log_event("global_hooks", "Ctrl+Z uses keyboard hook fallback");
-            }
-            false
-        }
-    };
+    let chords = register_chords(keyboard.is_some());
     KEYBOARD_AVAILABLE.store(keyboard.is_some(), Ordering::Release);
     crate::resident::settings_changed();
     crate::alt_diagnostics::record(if keyboard.is_some() {
@@ -490,11 +538,11 @@ fn install_hooks() -> InstalledHooks {
         "hook=unavailable"
     });
     MOUSE_AVAILABLE.store(mouse.is_some(), Ordering::Release);
-    NATIVE_CONFIG_HOTKEY.store(profile_registered, Ordering::Release);
+    with_hook_state(|state| state.registered_chords = chords);
     InstalledHooks {
         keyboard,
         mouse,
-        profile_registered,
+        chords,
     }
 }
 
@@ -522,177 +570,168 @@ unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPA
 }
 
 impl HookState {
-    fn handle_native_profile_shortcut(&self) {
-        if !recording_in(foreground_window()) {
-            self.profiles.request_next();
+    fn handle_native_shortcut(&self, message: &MSG) {
+        let Some(chord) = CHORDS.iter().find(|chord| {
+            chord.action as usize == message.wParam.0
+                && self.registered_chords & chord.action.bit() != 0
+        }) else {
+            return;
+        };
+        let foreground = foreground_window();
+        if recording_in(foreground) {
+            // Windows consumes registered chords before the editor sees them.
+            // Give the editor the keys it would have received with only a hook.
+            if chord.action != ChordAction::NextProfile {
+                let _ = unsafe {
+                    PostMessageW(
+                        HWND(foreground as *mut _),
+                        RECORD_SHORTCUT_KEY_MESSAGE,
+                        WPARAM(usize::from(chord.key)),
+                        LPARAM(if chord.action == ChordAction::BindWindow {
+                            1 << 29
+                        } else {
+                            0
+                        }),
+                    )
+                };
+            }
+            return;
+        }
+        self.dispatch_chord(chord.action, Some(message.pt));
+    }
+
+    fn dispatch_chord(&self, chord: ChordAction, point: Option<POINT>) -> bool {
+        let action = match chord {
+            ChordAction::NextProfile => HookAction::NextProfile,
+            ChordAction::ToggleRepeat => HookAction::ToggleRepeat,
+            ChordAction::BindWindow => HookAction::Bind(point.map(window_at_point)),
+        };
+        self.actions.send(action).is_ok()
+    }
+
+    fn finish_alt(&self, decision: Result<(), AltSkip>, foreground: isize) {
+        match decision {
+            Ok(()) if recording_in(foreground) => {
+                crate::alt_diagnostics::record(AltSkip::Recording.trace())
+            }
+            Ok(()) => {
+                if self.actions.send(HookAction::Toggle).is_err() {
+                    crate::alt_diagnostics::record("release=queue_unavailable");
+                }
+            }
+            Err(reason) => crate::alt_diagnostics::record(reason.trace()),
         }
     }
 
     fn handle_keyboard(&mut self, event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
         let key = physical_vk(event);
-        let normalized = normalize_vk(key);
         let is_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
         let injected = event.flags.0 & LLKHF_INJECTED.0 != 0;
-        if injected {
-            if key == VK_LEFT_ALT && !is_down {
-                crate::alt_diagnostics::record("release=injected_ignored");
-            }
-            if is_down {
-                crate::rapid_fire::injected_down(key);
-                self.input.cancel_alt();
-            }
-            return false;
-        }
 
         if !is_down {
-            let combo = self.input.combo_release(key);
-            if let Some(capture) = combo {
-                crate::rapid_fire::capture_combo_up(key, capture);
-            } else {
-                crate::rapid_fire::observe(key, false);
-            }
-            let shortcut = self.input.repeat_shortcut_up(key);
-            let swallowed = self.input.release(key);
+            let swallowed = self.input.release(key, injected);
             if key == VK_LEFT_ALT {
                 let foreground = foreground_window();
-                let decision = self.input.alt_up(Foreground::at(foreground));
-                match decision {
-                    Ok(()) if recording_in(foreground) => {
-                        crate::alt_diagnostics::record(AltSkip::Recording.trace())
-                    }
-                    Ok(()) => {
-                        if self.actions.send(HookAction::Toggle).is_err() {
-                            crate::alt_diagnostics::record("release=queue_unavailable");
-                        }
-                    }
-                    Err(reason) => crate::alt_diagnostics::record(reason.trace()),
-                }
+                let decision = self.input.alt_up(injected, Foreground::at(foreground));
+                self.finish_alt(decision, foreground);
             }
-            return swallowed || shortcut || combo.is_some();
+            if injected {
+                return swallowed;
+            }
+            if let Some(capture) = self.input.combo_release(key) {
+                crate::rapid_fire::capture_combo_up(key, capture);
+                return true;
+            }
+            crate::rapid_fire::observe(key, false);
+            return swallowed;
         }
 
-        let first_press = !self.input.pressed.contains(&key);
-        if first_press {
+        if injected {
+            crate::rapid_fire::injected_down(key);
+        }
+        if !self.input.pressed.contains(&key) {
             self.input.pressed.push(key);
         }
         if key != VK_LEFT_ALT {
             self.input.cancel_alt();
         }
-
-        // Keep repeats of a captured physical key paired with its original
-        // down, even if the foreground or enabled profile has since changed.
-        if self.input.combo_held.iter().any(|(held, _)| *held == key) {
+        if !injected && self.input.combo_held.iter().any(|(held, _)| *held == key) {
             return true;
         }
-        let needs_foreground =
-            !self.input.suppressed.is_empty() || matches!(normalized, VK_ALT | VK_SPACE | VK_Z);
+
+        let needs_foreground = matches!(key, VK_LEFT_ALT | VK_Z | VK_SPACE);
         let foreground = if needs_foreground {
             foreground_window()
         } else {
             0
         };
-        if self.input.repeat_shortcut_down(
-            key,
-            key == VK_Z && first_press && !key_is_down(key),
-            || {
-                !recording_in(foreground)
-                    && ctrl_is_down()
-                    && !alt_is_down(event)
-                    && (key_is_down(0xA0) || key_is_down(0xA1))
-                    && !key_is_down(0x5B)
-                    && !key_is_down(0x5C)
-            },
-            || {
-                crate::resident::toggle_master();
-            },
-        ) {
-            return true;
-        }
-        if first_press && crate::resident::master_enabled() {
-            if let Some(capture) = crate::rapid_fire::capture_combo_down(
-                key,
-                || {
-                    if needs_foreground {
-                        foreground
+        if key == VK_LEFT_ALT {
+            // GetAsyncKeyState still describes the state before this event.
+            // This lets a fresh down replace a stale gesture after reconnecting.
+            if !key_is_down(key) {
+                if recording_in(foreground) {
+                    self.input.alt = Some(AltPress {
+                        injected,
+                        start: Err(AltSkip::Recording),
+                    });
+                } else {
+                    crate::alt_diagnostics::record(if injected {
+                        "press=injected_received"
                     } else {
-                        foreground_window()
+                        "press=received"
+                    });
+                    let other_input = self.input.other_input_down(key, key_is_down);
+                    self.input
+                        .alt_down(injected, other_input, Foreground::at(foreground));
+                }
+            }
+            return false;
+        }
+
+        if needs_foreground {
+            if self.input.repeat_is_suppressed(key, injected, event.time) {
+                return true;
+            }
+            if recording_in(foreground) {
+                return false;
+            }
+            if let Some(action) = matching_chord(key, shortcut_modifiers(event)) {
+                if self.registered_chords & action.bit() == 0 && !key_is_down(key) {
+                    let point = if action == ChordAction::BindWindow {
+                        let mut point = POINT::default();
+                        unsafe { GetCursorPos(&mut point) }.ok().map(|()| point)
+                    } else {
+                        None
+                    };
+                    if self.dispatch_chord(action, point) {
+                        self.input.suppressed.push(SuppressedKey {
+                            key,
+                            injected,
+                            timestamp: event.time,
+                        });
+                        return true;
                     }
-                },
-                || {
-                    !key_is_down(key)
-                        && !ctrl_is_down()
-                        && !alt_is_down(event)
-                        && !other_shortcut_modifier_down()
-                },
-            ) {
+                }
+                // Registered chords must reach Windows to produce WM_HOTKEY.
+                return false;
+            }
+        }
+
+        // Remote input can invoke commands but cannot arm physical-key repeat.
+        if injected {
+            return false;
+        }
+        if crate::resident::master_enabled() {
+            let capture = crate::rapid_fire::capture_combo_down(key, foreground_window, || {
+                !key_is_down(key) && shortcut_modifiers(event).0 == 0
+            });
+            if let Some(capture) = capture {
                 self.input.combo_held.push((key, capture));
                 return true;
             }
         }
         crate::rapid_fire::observe(key, true);
-        if recording_in(foreground) {
-            if key == VK_LEFT_ALT {
-                self.input.alt = Some(Err(AltSkip::Recording));
-            } else {
-                self.input.cancel_alt();
-            }
-            return false;
-        }
-        if self.input.repeat_is_suppressed(key, foreground, event.time) {
-            return true;
-        }
-
-        if key == VK_LEFT_ALT {
-            // Windows has not yet updated the async state for this callback's
-            // event. Read the current physical state instead of trusting that
-            // we saw every prior key-up (e.g. across a desktop transition).
-            let first_press = !key_is_down(key);
-            if first_press {
-                crate::alt_diagnostics::record("press=received");
-                let other_input_down =
-                    self.input
-                        .other_input_down(key, false, false, true, key_is_down);
-                self.input
-                    .alt_down(true, other_input_down, Foreground::at(foreground));
-            }
-            return false;
-        }
-
-        if (normalized == VK_SPACE
-            || normalized == VK_Z && !NATIVE_CONFIG_HOTKEY.load(Ordering::Acquire))
-            && !key_is_down(key)
-            && ctrl_is_down()
-            && !self
-                .input
-                .other_input_down(key, true, normalized == VK_SPACE, false, key_is_down)
-        {
-            let handled = if normalized == VK_SPACE && alt_is_down(event) {
-                let mut point = POINT::default();
-                let candidate = unsafe { GetCursorPos(&mut point) }
-                    .ok()
-                    .map(|()| window_at_point(point));
-                self.actions.send(HookAction::Bind(candidate)).is_ok()
-            } else if normalized == VK_Z {
-                self.profiles.request_next()
-            } else {
-                false
-            };
-            if handled {
-                self.input.suppressed.push(SuppressedKey {
-                    key,
-                    foreground,
-                    timestamp: event.time,
-                });
-                return true;
-            }
-        }
-        // Windows consumes a registered profile shortcut after this hook.
-        let native_profile_shortcut = normalized == VK_Z
-            && NATIVE_CONFIG_HOTKEY.load(Ordering::Acquire)
-            && ctrl_is_down()
-            && !alt_is_down(event)
-            && !other_shortcut_modifier_down();
-        if !is_modifier(key) && !native_profile_shortcut {
+        if !is_modifier(key) {
             self.bound_window.observe_physical_down(key, || {
                 // The callback runs before Windows applies this event. An
                 // already-down key here is an OS repeat, not a new press.
@@ -722,16 +761,21 @@ fn key_is_down(key: u16) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
 }
 
-fn ctrl_is_down() -> bool {
-    key_is_down(VK_LEFT_CTRL) || key_is_down(VK_RIGHT_CTRL)
-}
-
-fn other_shortcut_modifier_down() -> bool {
-    [0xA0, 0xA1, 0x5B, 0x5C].into_iter().any(key_is_down)
-}
-
-fn alt_is_down(event: &KBDLLHOOKSTRUCT) -> bool {
-    event.flags.0 & LLKHF_ALTDOWN.0 != 0 || key_is_down(VK_LEFT_ALT) || key_is_down(0xA5)
+fn shortcut_modifiers(event: &KBDLLHOOKSTRUCT) -> HOT_KEY_MODIFIERS {
+    let mut modifiers = HOT_KEY_MODIFIERS(0);
+    if key_is_down(VK_LEFT_CTRL) || key_is_down(VK_RIGHT_CTRL) {
+        modifiers |= MOD_CONTROL;
+    }
+    if key_is_down(0xA0) || key_is_down(0xA1) {
+        modifiers |= MOD_SHIFT;
+    }
+    if event.flags.0 & LLKHF_ALTDOWN.0 != 0 || key_is_down(VK_LEFT_ALT) || key_is_down(0xA5) {
+        modifiers |= MOD_ALT;
+    }
+    if key_is_down(0x5B) || key_is_down(0x5C) {
+        modifiers |= MOD_WIN;
+    }
+    modifiers
 }
 
 fn physical_vk(event: &KBDLLHOOKSTRUCT) -> u16 {
@@ -839,21 +883,22 @@ mod tests {
         let main = focus(101, 12);
         let popup = focus(202, 12);
         let other = focus(303, 13);
-        assert_eq!(input.alt_up(main), Err(AltSkip::MissingDown));
-        input.alt_down(true, false, main);
         input.alt_down(false, false, main);
-        assert_eq!(input.alt_up(popup), Ok(()));
-        assert_eq!(input.alt_up(popup), Err(AltSkip::MissingDown));
-        input.alt_down(true, false, main);
-        assert_eq!(input.alt_up(other), Err(AltSkip::ForegroundChanged));
-        input.alt_down(true, false, main);
-        assert_eq!(input.alt_up(focus(0, 0)), Err(AltSkip::NoForeground));
-        input.alt_down(true, false, focus(0, 0));
-        assert_eq!(input.alt_up(main), Err(AltSkip::NoForeground));
-        input.alt_down(true, false, focus(101, 0));
-        assert_eq!(input.alt_up(focus(202, 0)), Err(AltSkip::ForegroundChanged));
-        input.alt_down(true, false, focus(101, 0));
-        assert_eq!(input.alt_up(main), Ok(()));
+        assert_eq!(input.alt_up(false, popup), Ok(()));
+        assert_eq!(input.alt_up(false, popup), Err(AltSkip::MissingDown));
+        input.alt_down(false, false, main);
+        assert_eq!(input.alt_up(false, other), Err(AltSkip::ForegroundChanged));
+        input.alt_down(false, false, main);
+        assert_eq!(input.alt_up(false, focus(0, 0)), Err(AltSkip::NoForeground));
+        input.alt_down(false, false, focus(0, 0));
+        assert_eq!(input.alt_up(false, main), Err(AltSkip::NoForeground));
+        input.alt_down(false, false, focus(101, 0));
+        assert_eq!(
+            input.alt_up(false, focus(202, 0)),
+            Err(AltSkip::ForegroundChanged)
+        );
+        input.alt_down(false, false, focus(101, 0));
+        assert_eq!(input.alt_up(false, main), Ok(()));
     }
 
     #[test]
@@ -861,24 +906,30 @@ mod tests {
         let mut input = KeyboardState::default();
         let main = focus(101, 12);
         let other = focus(303, 13);
-        input.alt_down(true, true, main);
-        input.alt_down(true, false, other);
-        assert_eq!(input.alt_up(other), Ok(()));
-        input.alt_down(true, false, other);
-        input.alt_down(true, true, other);
-        assert_eq!(input.alt_up(other), Err(AltSkip::Chord));
+        input.alt_down(false, true, main);
+        input.alt_down(false, false, other);
+        assert_eq!(input.alt_up(false, other), Ok(()));
+        input.alt_down(false, false, other);
+        input.alt_down(false, true, other);
+        assert_eq!(input.alt_up(false, other), Err(AltSkip::Chord));
     }
 
     #[test]
-    fn combinations_and_repeats_do_not_turn_into_solo_alt() {
+    fn both_input_sources_support_solo_alt_but_chords_and_unpaired_releases_do_not() {
         let mut input = KeyboardState::default();
         let main = focus(101, 12);
-        input.alt_down(true, false, main);
-        input.cancel_alt();
-        input.alt_down(false, false, main);
-        assert_eq!(input.alt_up(focus(202, 12)), Err(AltSkip::Chord));
-        input.alt_down(true, true, main);
-        assert_eq!(input.alt_up(main), Err(AltSkip::Chord));
+        for injected in [false, true] {
+            assert_eq!(input.alt_up(injected, main), Err(AltSkip::MissingDown));
+            input.alt_down(injected, false, main);
+            assert_eq!(input.alt_up(injected, main), Ok(()));
+            input.alt_down(injected, false, main);
+            input.cancel_alt();
+            assert_eq!(input.alt_up(injected, main), Err(AltSkip::Chord));
+            input.alt_down(injected, true, main);
+            assert_eq!(input.alt_up(injected, main), Err(AltSkip::Chord));
+            input.alt_down(injected, false, main);
+            assert_eq!(input.alt_up(!injected, main), Err(AltSkip::SourceChanged));
+        }
     }
 
     #[test]
@@ -890,12 +941,16 @@ mod tests {
         let (proceed, wait_proceed) = mpsc::channel();
         let worker = thread::spawn(move || {
             for action in incoming {
-                action.dispatch(&engine, |candidate| {
-                    assert_eq!(candidate, Some(42));
-                    started.send(()).unwrap();
-                    wait_proceed.recv_timeout(Duration::from_secs(3)).unwrap();
-                    true
-                });
+                action.dispatch(
+                    &engine,
+                    || unreachable!(),
+                    |candidate| {
+                        assert_eq!(candidate, Some(42));
+                        started.send(()).unwrap();
+                        wait_proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+                        true
+                    },
+                );
             }
         });
         actions.send(HookAction::Bind(Some(42))).unwrap();
@@ -917,49 +972,49 @@ mod tests {
             pressed: vec![0x09, VK_LEFT_CTRL],
             ..KeyboardState::default()
         };
-        assert!(!input.other_input_down(VK_LEFT_ALT, false, false, true, |_| false));
+        assert!(!input.other_input_down(VK_LEFT_ALT, |_| false));
         assert!(input.pressed.is_empty());
-        assert!(input.other_input_down(VK_LEFT_ALT, false, false, true, |key| key == VK_RIGHT_CTRL));
-        assert!(input.other_input_down(VK_LEFT_ALT, false, false, true, |key| key == 0x02));
+        assert!(input.other_input_down(VK_LEFT_ALT, |key| key == VK_RIGHT_CTRL));
+        assert!(input.other_input_down(VK_LEFT_ALT, |key| key == 0x02));
     }
 
     #[test]
-    fn suppressed_shortcut_keys_recover_after_focus_loss_or_missing_release() {
+    fn suppressed_shortcuts_end_on_release_or_a_gap_after_a_missing_release() {
         let mut input = KeyboardState::default();
         input.suppressed.push(SuppressedKey {
             key: VK_Z,
-            foreground: 1,
+            injected: true,
             timestamp: u32::MAX - 10,
         });
-        assert!(input.repeat_is_suppressed(VK_Z, 1, 10));
-        assert!(!input.repeat_is_suppressed(VK_Z, 2, 20));
+        assert!(input.repeat_is_suppressed(VK_Z, true, 10));
+        assert!(!input.repeat_is_suppressed(VK_SPACE, true, 20));
+        assert!(!input.release(VK_Z, false));
+        assert!(input.repeat_is_suppressed(VK_Z, true, 21));
+        assert!(input.release(VK_Z, true));
+        assert!(!input.repeat_is_suppressed(VK_Z, true, 22));
         input.suppressed.push(SuppressedKey {
             key: VK_Z,
-            foreground: 1,
+            injected: false,
             timestamp: 30,
         });
-        assert!(!input.repeat_is_suppressed(VK_Z, 1, 30 + MAX_REPEAT_GAP_MS));
-        assert!(!input.release(0x58));
+        assert!(!input.repeat_is_suppressed(VK_Z, false, 30 + MAX_REPEAT_GAP_MS));
+        assert!(!input.release(0x58, false));
     }
 
     #[test]
-    fn ctrl_shift_z_toggles_once_per_hold_and_yields_to_recording() {
-        let mut input = KeyboardState::default();
-        let mut toggles = 0;
-        let mut toggle = || toggles += 1;
-
-        // An armed recording owns this chord.
-        assert!(!input.repeat_shortcut_down(VK_Z, true, || false, &mut toggle));
-        assert!(!input.repeat_shortcut_up(VK_Z));
-
-        assert!(input.repeat_shortcut_down(VK_Z, true, || true, &mut toggle));
-        assert!(input.repeat_shortcut_down(VK_Z, false, || false, &mut toggle));
-        assert!(!input.repeat_shortcut_down(0x58, true, || true, &mut toggle));
-        assert!(!input.repeat_shortcut_up(0x58));
-        assert!(input.repeat_shortcut_up(VK_Z));
-        assert!(!input.repeat_shortcut_up(VK_Z));
-        assert!(input.repeat_shortcut_down(VK_Z, true, || true, &mut toggle));
-        assert_eq!(toggles, 2);
+    fn chord_fallback_matches_the_native_registration_and_excludes_other_modifiers() {
+        for chord in &CHORDS {
+            assert_eq!(
+                matching_chord(chord.key, chord.modifiers),
+                Some(chord.action)
+            );
+            assert_eq!(matching_chord(chord.key, chord.modifiers | MOD_WIN), None);
+        }
+        assert_eq!(matching_chord(VK_Z, MOD_CONTROL | MOD_ALT), None);
+        assert_eq!(
+            matching_chord(VK_SPACE, MOD_CONTROL | MOD_SHIFT | MOD_ALT),
+            None
+        );
     }
 
     #[test]

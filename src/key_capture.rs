@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::hotkey::{is_modifier, key_display_name, VK_ALT, VK_CONTROL, VK_SHIFT};
+use crate::hotkey::{is_modifier, key_display_name};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -13,7 +13,7 @@ const ALT_CONTEXT: isize = 1 << 29;
 const ESCAPE: u16 = 0x1B;
 const PROCESS_KEY: u16 = 0xE5;
 const PACKET_KEY: u16 = 0xE7;
-const REPEAT_KEY: usize = 0x5A;
+pub const RECORD_SHORTCUT_KEY_MESSAGE: u32 = WM_APP + 1;
 
 // Only the main window's UI thread can record. The global shortcuts thread
 // uses this HWND solely to avoid running its own shortcuts while recording.
@@ -70,7 +70,6 @@ impl Recording {
 struct State {
     hwnd: isize,
     recording: Recording,
-    repeat_shortcut_held: bool,
     context: Option<egui::Context>,
 }
 
@@ -178,50 +177,7 @@ impl WindowKeyCapture {
                 // Ask the IME for the original key before winit translates the message.
                 unsafe { ImmGetVirtualKey(hwnd) as u16 }
             },
-            crate::resident::toggle_master,
         )
-    }
-
-    fn handle_repeat_shortcut(
-        &self,
-        msg: &MSG,
-        is_foreground: bool,
-        down: bool,
-        key_down: impl Fn(i32) -> bool,
-        toggle: impl FnOnce(),
-    ) -> bool {
-        if msg.wParam.0 != REPEAT_KEY {
-            return false;
-        }
-        let context = {
-            let mut state = self.0.borrow_mut();
-            if state.recording.slot.is_some() {
-                return false;
-            }
-            if !down {
-                return std::mem::take(&mut state.repeat_shortcut_held);
-            }
-            if msg.lParam.0 & PREVIOUS_KEY_STATE != 0 {
-                return state.repeat_shortcut_held;
-            }
-            // A fresh press supersedes a release that went to another application.
-            state.repeat_shortcut_held = is_foreground
-                && msg.message == WM_KEYDOWN
-                && msg.lParam.0 & ALT_CONTEXT == 0
-                && key_down(i32::from(VK_CONTROL))
-                && key_down(i32::from(VK_SHIFT))
-                && ![i32::from(VK_ALT), 0x5B, 0x5C].into_iter().any(key_down);
-            if !state.repeat_shortcut_held {
-                return false;
-            }
-            state.context.clone()
-        };
-        // The global hook consumes its own Z messages before they reach this window.
-        toggle();
-        if let Some(context) = context {
-            context.request_repaint();
-        }
-        true
     }
 
     fn handle_message_with(
@@ -230,18 +186,15 @@ impl WindowKeyCapture {
         foreground: impl FnOnce() -> isize,
         key_down: impl Fn(i32) -> bool,
         ime_key: impl FnOnce(HWND) -> u16,
-        toggle: impl FnOnce(),
     ) -> bool {
-        let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let from_shortcut = msg.message == RECORD_SHORTCUT_KEY_MESSAGE;
+        let down = from_shortcut || matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
         if !down && !matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) {
             return false;
         }
         {
             let state = self.0.borrow();
-            if msg.wParam.0 != REPEAT_KEY
-                && state.recording.slot.is_none()
-                && state.recording.swallow_until_up.is_none()
-            {
+            if state.recording.slot.is_none() && state.recording.swallow_until_up.is_none() {
                 return false;
             }
         }
@@ -257,7 +210,7 @@ impl WindowKeyCapture {
                 state.recording.slot = None;
                 state.recording.swallow_until_up = None;
                 false
-            } else {
+            } else if !from_shortcut || was_armed {
                 let key = if msg.wParam.0 == usize::from(PROCESS_KEY) {
                     ime_key(msg.hwnd)
                 } else {
@@ -269,12 +222,18 @@ impl WindowKeyCapture {
                 let system_shortcut = down
                     && !is_modifier(key)
                     && (alt_shortcut || win || key == ESCAPE && key_down(0x11));
-                state.recording.handle_key(
+                let handled = state.recording.handle_key(
                     key,
                     down,
                     msg.lParam.0 & PREVIOUS_KEY_STATE != 0,
                     system_shortcut,
-                )
+                );
+                if from_shortcut {
+                    state.recording.swallow_until_up = None;
+                }
+                handled
+            } else {
+                false
             };
             let finished = was_armed && state.recording.slot.is_none();
             if finished {
@@ -285,7 +244,7 @@ impl WindowKeyCapture {
         if let Some(context) = repaint {
             context.request_repaint();
         }
-        handled || self.handle_repeat_shortcut(msg, front == hwnd, down, key_down, toggle)
+        handled || from_shortcut
     }
 }
 
@@ -302,7 +261,6 @@ mod tests {
     use super::*;
     use crate::config::{KeyConfig, KEY_SLOT_COUNT};
     use parking_lot::RwLock;
-    use std::cell::Cell;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
 
     #[test]
@@ -322,9 +280,8 @@ mod tests {
             lParam: LPARAM(modifiers),
             ..Default::default()
         };
-        let dispatch = |msg: &MSG, front| {
-            capture.handle_message_with(msg, || front, |_| false, |_| 0x41, || unreachable!())
-        };
+        let dispatch =
+            |msg: &MSG, front| capture.handle_message_with(msg, || front, |_| false, |_| 0x41);
 
         assert!(!capture.arm_in_window(19, OTHER));
         assert!(capture.arm_in_window(19, EDITOR));
@@ -357,72 +314,35 @@ mod tests {
     }
 
     #[test]
-    fn foreground_ctrl_shift_z_handles_the_chord_once_and_yields_to_an_armed_slot() {
+    fn registered_chords_can_yield_to_an_armed_slot() {
         const EDITOR: isize = 606;
         const OTHER: isize = 707;
         let capture = WindowKeyCapture::default();
         capture.attach(EDITOR, egui::Context::default());
-        let toggles = Cell::new(0);
-        let dispatch = |hwnd, front, message, flags, modifiers: &[u16]| {
+        let dispatch = |hwnd, front, vk, flags| {
             let msg = MSG {
                 hwnd: HWND(hwnd as *mut _),
-                message,
-                wParam: WPARAM(REPEAT_KEY),
+                message: RECORD_SHORTCUT_KEY_MESSAGE,
+                wParam: WPARAM(vk),
                 lParam: LPARAM(flags),
                 ..Default::default()
             };
-            capture.handle_message_with(
-                &msg,
-                || front,
-                |key| modifiers.contains(&(key as u16)),
-                |_| unreachable!(),
-                || toggles.set(toggles.get() + 1),
-            )
+            capture.handle_message_with(&msg, || front, |_| false, |_| unreachable!())
         };
-        let chord = &[VK_CONTROL, VK_SHIFT];
-
-        assert!(!dispatch(OTHER, EDITOR, WM_KEYDOWN, 0, chord));
-        assert!(!dispatch(EDITOR, OTHER, WM_KEYDOWN, 0, chord));
-        assert!(!dispatch(EDITOR, EDITOR, WM_KEYDOWN, 0, &[]));
-        assert!(!dispatch(EDITOR, EDITOR, WM_KEYDOWN, 0, &[VK_CONTROL],));
-        assert!(!dispatch(EDITOR, EDITOR, WM_SYSKEYDOWN, ALT_CONTEXT, chord));
-        assert_eq!(toggles.get(), 0);
-
-        assert!(dispatch(EDITOR, EDITOR, WM_KEYDOWN, 0, chord));
-        assert!(dispatch(
-            EDITOR,
-            EDITOR,
-            WM_KEYDOWN,
-            PREVIOUS_KEY_STATE,
-            chord
-        ));
-        assert!(dispatch(EDITOR, EDITOR, WM_KEYUP, PREVIOUS_KEY_STATE, &[]));
-        assert!(!dispatch(EDITOR, EDITOR, WM_KEYUP, PREVIOUS_KEY_STATE, &[]));
-        assert_eq!(toggles.get(), 1);
-
-        assert!(dispatch(EDITOR, EDITOR, WM_KEYDOWN, 0, chord));
-        assert!(dispatch(
-            EDITOR,
-            EDITOR,
-            WM_KEYUP,
-            PREVIOUS_KEY_STATE,
-            chord
-        ));
-        assert_eq!(toggles.get(), 2);
-
+        assert!(!dispatch(EDITOR, EDITOR, 0x5A, 0));
         assert!(capture.arm_in_window(0, EDITOR));
-        assert!(dispatch(EDITOR, EDITOR, WM_KEYDOWN, 0, chord));
-        assert!(dispatch(
-            EDITOR,
-            EDITOR,
-            WM_KEYUP,
-            PREVIOUS_KEY_STATE,
-            chord
-        ));
+        assert!(!dispatch(OTHER, EDITOR, 0x5A, 0));
+        assert!(dispatch(EDITOR, EDITOR, 0x5A, 0));
+        assert!(!dispatch(EDITOR, EDITOR, 0x5A, 0));
         let config = RwLock::new(Config::default());
         capture.apply_result(&config);
-        assert_eq!(config.read().keys[0].vk_code, REPEAT_KEY as u16);
-        assert_eq!(toggles.get(), 2);
+        assert_eq!(config.read().keys[0].vk_code, 0x5A);
+
+        assert!(capture.arm_in_window(1, EDITOR));
+        assert!(dispatch(EDITOR, EDITOR, 0x20, ALT_CONTEXT));
+        assert_eq!(capture.active_slot(), None);
+        capture.apply_result(&config);
+        assert_eq!(config.read().keys[1].vk_code, 0);
     }
 
     #[test]
@@ -458,9 +378,7 @@ mod tests {
             wParam: WPARAM(vk),
             ..Default::default()
         };
-        let dispatch = |msg: &MSG| {
-            capture.handle_message_with(msg, || EDITOR, |_| false, |_| 0, || unreachable!())
-        };
+        let dispatch = |msg: &MSG| capture.handle_message_with(msg, || EDITOR, |_| false, |_| 0);
 
         assert!(capture.arm_in_window(0, EDITOR));
         assert!(dispatch(&message(0x41)));
@@ -499,7 +417,7 @@ mod tests {
                 wParam: WPARAM(usize::from(RECORDED)),
                 ..Default::default()
             };
-            capture.handle_message_with(&msg, || EDITOR, |_| false, |_| 0, || unreachable!())
+            capture.handle_message_with(&msg, || EDITOR, |_| false, |_| 0)
         };
 
         let _ = context.run(
