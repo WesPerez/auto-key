@@ -1,6 +1,6 @@
-# AutoKey-Rust
+# AutoKey
 
-AutoKey-Rust 是一个 Windows 桌面按键调度工具，使用 Rust、egui 和标准 Win32 API 实现。
+AutoKey 是一个 Windows 桌面按键调度工具，使用 Rust、egui 和标准 Win32 API 实现。
 
 ## 功能
 
@@ -19,7 +19,7 @@ AutoKey-Rust 是一个 Windows 桌面按键调度工具，使用 Rust、egui 和
 - `Ctrl+Shift+Z` 或表格上方的开关控制连发和组合，默认开启。开启时图标中心为蓝白色，关闭时变为红色。右上角保留原有配置编号。
 - 系统托盘、开机启动、最小化/关闭到托盘
 - 单实例运行；再次启动会唤醒已有窗口
-- 自动保存、错误日志和旧 C# 配置迁移
+- 自动保存、错误日志和已有配置导入
 
 ## 行为说明
 
@@ -119,3 +119,9 @@ dist\AutoKeyRust.exe
 后台 `PostMessage` 是否有效由目标程序的消息处理方式决定；管理员权限程序通常要求本程序也以同等权限运行。绑定会持续核验窗口句柄、所属进程、线程和窗口类，重绑或身份变化会停止当前任务。窗口失效或 `PostMessageW` 调用失败时不会降级为向当前前台应用发送输入；程序无法判断目标是否实际消费了已成功投递的消息。
 
 检测相关承诺与当前实现的逐项核查见 [DETECTION_AUDIT.md](DETECTION_AUDIT.md)。
+
+## 项目结构
+
+`src/` 维护 Rust 应用，`scripts/` 维护 Windows 发布和隔离验收，`vendor/eframe/` 保存实际使用的事件循环补丁及许可证。构建使用本仓库与 Cargo 锁定依赖。
+
+启动与托盘由 `main`、`resident`、`tray`、`single_instance` 和 `autostart` 管理，配置由 `config` 与 `profiles` 保存。`engine`、`rapid_fire`、`combo` 和 `output_gate` 协调自动调度与手动输入，`window` 核对绑定目标，`input` 投递窗口消息。界面交互见[使用说明](GUI_GUIDE.md)。

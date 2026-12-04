@@ -1,7 +1,7 @@
 # 快速开始
 
 ```powershell
-cd path\to\auto-key-rust
+cd path\to\auto-key
 cargo build --release
 .\target\release\AutoKeyRust.exe
 ```
