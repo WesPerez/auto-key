@@ -60,6 +60,8 @@ cargo test --locked tiny_mouse_macro_alt_stops_the_real_engine_without_sending_e
 
 结果：通过。常规测试同时为 118 通过、0 失败、9 忽略；忽略项中的本次因果实验已单独执行通过。格式检查和 diff 检查通过。依赖中的既有 `DummyStorage` dead_code 告警仍存在。
 
+另外独立编译 TinyMouseMacro 源码，并用临时控制台宿主反射调用 `PlaybackSelfTest.Run`（没有调用应用 Main 或完整 UI 自测）。47 项离线回放检查全部通过：包括 vmware 与 GameViewer 两组“左 Alt Down/Up 先于焦点交接和点击”、远程松开后的 100ms 交接等待、扫描码 0x38 的左 Alt 数据包、取消时释放按键。该测试使用 FakeDesktop/FakeInput，只操作内存模型，不发送全局输入、不切换真实窗口。输出保存在 `logs/input-audit-20261205/tiny-offline-playback.txt`；临时构建目录回收，没有部署 TinyMouseMacro。
+
 实验边界：输入事件直接调用处理函数，没有实测 Windows 全局投递、UU 转发或 VMware 客户机接收；它验证当前应用内部因果，不能替代原故障现场的双端同期观测。
 
 另做了 45 秒只读全局 Alt／ESC 观察，未捕获到相关事件。该观察始终调用下一钩子，不吞键、不注入输入；因窗口内没有样本，不能据此支持或排除任何来源。观察结果同样保存在本机证据目录。
