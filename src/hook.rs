@@ -813,26 +813,30 @@ unsafe extern "system" fn mouse_proc(code: i32, w_param: WPARAM, l_param: LPARAM
     if code >= 0 && l_param.0 != 0 {
         let event = &*(l_param.0 as *const MSLLHOOKSTRUCT);
         let message = w_param.0 as u32;
-        with_hook_state(|state| {
-            if matches!(
-                message,
-                WM_LBUTTONDOWN
-                    | WM_RBUTTONDOWN
-                    | WM_MBUTTONDOWN
-                    | WM_XBUTTONDOWN
-                    | WM_MOUSEWHEEL
-                    | WM_MOUSEHWHEEL
-            ) {
-                state.input.cancel_alt();
-            }
-            if let Some(point) = right_drag_release(&mut state.right_drag, message, event.pt) {
-                let _ = state
-                    .actions
-                    .send(HookAction::Bind(Some(window_at_point(point))));
-            }
-        });
+        with_hook_state(|state| state.handle_mouse(message, event.pt));
     }
     CallNextHookEx(None, code, w_param, l_param)
+}
+
+impl HookState {
+    fn handle_mouse(&mut self, message: u32, point: POINT) {
+        if matches!(
+            message,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_XBUTTONDOWN
+                | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
+        ) {
+            self.input.cancel_alt();
+        }
+        if let Some(point) = right_drag_release(&mut self.right_drag, message, point) {
+            let _ = self
+                .actions
+                .send(HookAction::Bind(Some(window_at_point(point))));
+        }
+    }
 }
 
 fn right_drag_release(start: &mut Option<POINT>, message: u32, point: POINT) -> Option<POINT> {
@@ -860,9 +864,110 @@ fn is_binding_drag(start: POINT, end: POINT) -> bool {
 mod tests {
     use super::*;
 
+    fn isolated_hook() -> (
+        crate::input::tests::HiddenWindow,
+        HookState,
+        mpsc::Receiver<HookAction>,
+    ) {
+        let window = crate::input::tests::HiddenWindow::create(HWND::default());
+        let (actions, incoming) = mpsc::channel();
+        let hook = HookState {
+            bound_window: Arc::new(window::WindowBinding::default()),
+            actions,
+            input: KeyboardState::default(),
+            registered_chords: 0,
+            right_drag: None,
+        };
+        (window, hook, incoming)
+    }
+
+    #[test]
+    fn mouse_moves_alone_do_not_toggle_bind_or_create_alt() {
+        let (_window, mut hook, incoming) = isolated_hook();
+        for x in [-1920, -1, 0, 1920, 3840, 7680] {
+            hook.handle_mouse(WM_MOUSEMOVE, POINT { x, y: 400 });
+        }
+        assert!(hook.input.alt.is_none());
+        assert!(hook.right_drag.is_none());
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn old_alt_down_survives_mouse_moves_and_pairs_with_late_up() {
+        struct RestoreInput;
+        impl Drop for RestoreInput {
+            fn drop(&mut self) {
+                DIAGNOSTIC_INPUT.with(|input| *input.borrow_mut() = None);
+            }
+        }
+        let _restore = RestoreInput;
+        for injected in [false, true] {
+            let (window, mut hook, incoming) = isolated_hook();
+            let (other_window, _, _) = isolated_hook();
+            let set_focus = |hwnd: HWND| {
+                DIAGNOSTIC_INPUT.with(|input| *input.borrow_mut() = Some((hwnd.0 as isize, None)));
+            };
+            set_focus(window.0);
+            let mut alt = keyboard_event(0x12, 0x38, false);
+            alt.flags = if injected {
+                LLKHF_INJECTED
+            } else {
+                KBDLLHOOKSTRUCT_FLAGS(0)
+            };
+            alt.time = 1_000;
+            assert!(!hook.handle_keyboard(&alt, WM_SYSKEYDOWN));
+            assert!(incoming.try_recv().is_err());
+
+            // A former release is missing. Moving away and back produces no
+            // keyboard events; the handler has no gesture expiry or focus history.
+            set_focus(other_window.0);
+            hook.handle_mouse(WM_MOUSEMOVE, POINT { x: 3840, y: 400 });
+            set_focus(window.0);
+            hook.handle_mouse(WM_MOUSEMOVE, POINT { x: 100, y: 400 });
+            assert!(hook.input.alt.is_some());
+            assert!(
+                incoming.try_recv().is_err(),
+                "movement itself must not toggle"
+            );
+
+            alt.time = 121_000;
+            alt.flags |= LLKHF_UP | LLKHF_ALTDOWN;
+            assert!(!hook.handle_keyboard(&alt, WM_SYSKEYUP));
+            assert!(matches!(incoming.try_recv(), Ok(HookAction::Toggle)));
+            assert!(incoming.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn late_right_release_can_complete_an_old_binding_drag_but_move_cannot() {
+        let mut start = None;
+        let origin = POINT { x: 100, y: 100 };
+        let destination = POINT { x: 3840, y: 400 };
+        assert_eq!(right_drag_release(&mut start, WM_RBUTTONDOWN, origin), None);
+        assert_eq!(
+            right_drag_release(&mut start, WM_MOUSEMOVE, destination),
+            None
+        );
+        assert_eq!(start, Some(origin));
+        assert_eq!(
+            right_drag_release(&mut start, WM_RBUTTONUP, destination),
+            Some(destination)
+        );
+    }
+
     #[test]
     #[ignore = "isolated causal probe; no global hooks or desktop input"]
     fn tiny_mouse_macro_alt_stops_the_real_engine_without_sending_escape() {
+        exercise_alt_stop(false);
+    }
+
+    #[test]
+    #[ignore = "isolated stale-release probe; no global hooks or desktop input"]
+    fn old_alt_down_and_late_up_after_mouse_moves_stop_the_real_engine() {
+        exercise_alt_stop(true);
+    }
+
+    fn exercise_alt_stop(stale_release: bool) {
         use crate::config::{AppPreferences, Config, KeyConfig};
         use crate::input::tests::HiddenWindow;
         use parking_lot::{Mutex, RwLock};
@@ -947,16 +1052,26 @@ mod tests {
         let mut alt = keyboard_event(0x12, 0x38, false);
         alt.flags = LLKHF_INJECTED;
         alt.dwExtraInfo = 0x544D4D31; // TinyMouseMacro's actual MacroInputTag.
+        alt.time = 1000;
         assert!(!hook.handle_keyboard(&alt, WM_SYSKEYDOWN));
         assert!(incoming.try_recv().is_err(), "down alone must not toggle");
         assert!(running.load(Ordering::Acquire));
+        if stale_release {
+            for x in [3840, 100] {
+                hook.handle_mouse(WM_MOUSEMOVE, POINT { x, y: 400 });
+            }
+            assert!(incoming.try_recv().is_err());
+            assert!(running.load(Ordering::Acquire), "moves alone must not stop");
+            // Advance the native event timestamp, without waiting or injecting.
+            alt.time = 121_000;
+        }
         alt.flags = LLKHF_INJECTED | LLKHF_UP | LLKHF_ALTDOWN;
         assert!(!hook.handle_keyboard(&alt, WM_SYSKEYUP));
         let action = incoming.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(matches!(action, HookAction::Toggle));
         action.dispatch(&commands, || unreachable!(), |_| unreachable!());
         wait(false);
-        println!("tagged injected Alt -> real hook -> ToggleRunning -> real engine stopped");
+        println!("stale_release={stale_release}: Alt -> real hook -> ToggleRunning -> real engine stopped");
 
         // A release without a down and Alt used with another key must not toggle.
         assert!(!hook.handle_keyboard(&alt, WM_SYSKEYUP));
