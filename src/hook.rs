@@ -750,6 +750,10 @@ impl HookState {
 }
 
 fn foreground_window() -> isize {
+    #[cfg(test)]
+    if let Some(hwnd) = DIAGNOSTIC_INPUT.with(|input| input.borrow().map(|input| input.0)) {
+        return hwnd;
+    }
     unsafe { GetForegroundWindow().0 as isize }
 }
 
@@ -758,7 +762,20 @@ fn window_at_point(point: POINT) -> isize {
 }
 
 fn key_is_down(key: u16) -> bool {
+    #[cfg(test)]
+    if let Some(down) =
+        DIAGNOSTIC_INPUT.with(|input| input.borrow().map(|input| input.1 == Some(key)))
+    {
+        return down;
+    }
     unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
+}
+
+// Only the isolated diagnostic test overrides observations. It calls the real
+// handler without installing hooks, activating windows or injecting desktop input.
+#[cfg(test)]
+thread_local! {
+    static DIAGNOSTIC_INPUT: RefCell<Option<(isize, Option<u16>)>> = const { RefCell::new(None) };
 }
 
 fn shortcut_modifiers(event: &KBDLLHOOKSTRUCT) -> HOT_KEY_MODIFIERS {
@@ -842,6 +859,145 @@ fn is_binding_drag(start: POINT, end: POINT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "isolated causal probe; no global hooks or desktop input"]
+    fn tiny_mouse_macro_alt_stops_the_real_engine_without_sending_escape() {
+        use crate::config::{AppPreferences, Config, KeyConfig};
+        use crate::input::tests::HiddenWindow;
+        use parking_lot::{Mutex, RwLock};
+        use std::time::{Duration, Instant};
+
+        struct RestoreInput;
+        impl Drop for RestoreInput {
+            fn drop(&mut self) {
+                DIAGNOSTIC_INPUT.with(|input| *input.borrow_mut() = None);
+            }
+        }
+        let _restore = RestoreInput;
+        let root = HiddenWindow::create(HWND::default());
+        let child = HiddenWindow::create(root.0);
+        let foreground_before = unsafe { GetForegroundWindow() };
+        let mut cursor_before = POINT::default();
+        unsafe { GetCursorPos(&mut cursor_before) }.unwrap();
+        DIAGNOSTIC_INPUT.with(|input| *input.borrow_mut() = Some((root.0 .0 as isize, None)));
+
+        let bound = Arc::new(window::WindowBinding::for_hidden_window(root.0, child.0));
+        let (actions, incoming) = mpsc::channel();
+        let mut hook = HookState {
+            bound_window: bound.clone(),
+            actions,
+            input: KeyboardState::default(),
+            registered_chords: 0,
+            right_drag: None,
+        };
+        let (commands, queue) = mpsc::channel();
+        let running = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(RwLock::new(String::new()));
+        let mut config = Config {
+            global_random_delay: 0,
+            timing_variation_level: 0,
+            ..Config::default()
+        };
+        config.keys.fill(KeyConfig::default());
+        config.keys[0] = KeyConfig {
+            enabled: true,
+            vk_code: b'S'.into(),
+            key_name: "S".into(),
+            base_delay: 1000,
+            random_range: 0,
+            ..KeyConfig::default()
+        };
+        let mut engine = crate::engine::AutomationEngine::spawn(
+            queue,
+            commands.clone(),
+            Arc::new(RwLock::new(config)),
+            running.clone(),
+            Arc::new(RwLock::new(vec![false; crate::config::KEY_SLOT_COUNT])),
+            bound,
+            status.clone(),
+            Arc::new(RwLock::new(AppPreferences::default())),
+            Arc::new(Mutex::new(())),
+            Arc::new(crate::output_gate::OutputGate::default()),
+        )
+        .unwrap();
+        let wait = |expected| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while running.load(Ordering::Acquire) != expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "engine status: {}",
+                    status.read()
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        commands.send(AppCommand::Start).unwrap();
+        wait(true);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let first = loop {
+            if let Some(message) = child.key_message() {
+                break message;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(first.wParam.0, usize::from(b'S'));
+
+        let mut alt = keyboard_event(0x12, 0x38, false);
+        alt.flags = LLKHF_INJECTED;
+        alt.dwExtraInfo = 0x544D4D31; // TinyMouseMacro's actual MacroInputTag.
+        assert!(!hook.handle_keyboard(&alt, WM_SYSKEYDOWN));
+        assert!(incoming.try_recv().is_err(), "down alone must not toggle");
+        assert!(running.load(Ordering::Acquire));
+        alt.flags = LLKHF_INJECTED | LLKHF_UP | LLKHF_ALTDOWN;
+        assert!(!hook.handle_keyboard(&alt, WM_SYSKEYUP));
+        let action = incoming.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(action, HookAction::Toggle));
+        action.dispatch(&commands, || unreachable!(), |_| unreachable!());
+        wait(false);
+        println!("tagged injected Alt -> real hook -> ToggleRunning -> real engine stopped");
+
+        // A release without a down and Alt used with another key must not toggle.
+        assert!(!hook.handle_keyboard(&alt, WM_SYSKEYUP));
+        assert!(incoming.try_recv().is_err());
+        alt.flags = LLKHF_INJECTED;
+        assert!(!hook.handle_keyboard(&alt, WM_SYSKEYDOWN));
+        let mut other = keyboard_event(b'A'.into(), 0x1E, false);
+        other.flags = LLKHF_INJECTED;
+        assert!(!hook.handle_keyboard(&other, WM_KEYDOWN));
+        other.flags = LLKHF_INJECTED | LLKHF_UP;
+        assert!(!hook.handle_keyboard(&other, WM_KEYUP));
+        alt.flags = LLKHF_INJECTED | LLKHF_UP | LLKHF_ALTDOWN;
+        assert!(!hook.handle_keyboard(&alt, WM_SYSKEYUP));
+        assert!(incoming.try_recv().is_err());
+
+        // A physical Alt remains a working positive control.
+        commands.send(AppCommand::Start).unwrap();
+        wait(true);
+        alt.flags = KBDLLHOOKSTRUCT_FLAGS(0);
+        alt.dwExtraInfo = 0;
+        assert!(!hook.handle_keyboard(&alt, WM_SYSKEYDOWN));
+        alt.flags = LLKHF_UP | LLKHF_ALTDOWN;
+        assert!(!hook.handle_keyboard(&alt, WM_SYSKEYUP));
+        incoming
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .dispatch(&commands, || unreachable!(), |_| unreachable!());
+        wait(false);
+        engine.join();
+        while let Some(message) = child.key_message() {
+            assert_eq!(message.wParam.0, usize::from(b'S'), "unexpected output key");
+        }
+        let mut cursor_after = POINT::default();
+        unsafe { GetCursorPos(&mut cursor_after) }.unwrap();
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground_before);
+        assert_eq!(
+            (cursor_after.x, cursor_after.y),
+            (cursor_before.x, cursor_before.y)
+        );
+        println!("controls passed; output only S; foreground and pointer unchanged");
+    }
 
     fn keyboard_event(vk: u32, scan_code: u32, extended: bool) -> KBDLLHOOKSTRUCT {
         KBDLLHOOKSTRUCT {
