@@ -1,72 +1,78 @@
 use super::*;
 
-struct MainKey {
+const MINIMUM_HOLD: Duration = Duration::from_secs(1);
+
+struct RepeatRow {
     row: usize,
     vk: u16,
-    visited: bool,
-    down: bool,
-    due: Instant,
+    until: Option<Instant>,
 }
 
-pub(super) struct SustainedKeys<'a, T>
-where
-    T: PressTarget,
-{
+pub(super) struct SustainedKeys<'a, T: PressTarget> {
     target: &'a T,
-    keys: Vec<MainKey>,
+    rows: Vec<RepeatRow>,
+    down: [bool; 255],
+    due: [Option<Instant>; 255],
     gate: Option<Arc<OutputGate>>,
     epoch: Option<u64>,
 }
 
 impl<'a, T: PressTarget> SustainedKeys<'a, T> {
-    pub(super) fn new(target: &'a T, rows: &[RunKey]) -> Self {
-        let mut use_count = [0usize; 256];
-        for row in rows {
-            for &vk in row
-                .config
-                .combo_prefix
-                .iter()
-                .chain(std::iter::once(&row.config.vk_code))
-            {
-                use_count[usize::from(vk)] += 1;
-            }
-        }
-        let keys = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(row, key)| {
-                let k = &key.config;
-                // A shared key still needs distinct down/up pairs for its other rows.
-                (k.rapid_fire
-                    && use_count[usize::from(k.vk_code)] == 1
-                    && k.combo_min_interval_ms
-                        .get(&k.vk_code)
-                        .copied()
-                        .unwrap_or(0)
-                        == 0)
-                    .then(|| MainKey {
-                        row,
-                        vk: k.vk_code,
-                        visited: false,
-                        down: false,
-                        due: Instant::now(),
-                    })
-            })
-            .collect();
+    pub(super) fn new(target: &'a T, keys: &[RunKey]) -> Self {
         Self {
             target,
-            keys,
+            rows: keys
+                .iter()
+                .enumerate()
+                .filter(|(_, key)| key.config.rapid_fire)
+                .map(|(row, key)| RepeatRow {
+                    row,
+                    vk: key.config.vk_code,
+                    until: None,
+                })
+                .collect(),
+            down: [false; 255],
+            due: [None; 255],
             gate: target.combo_gate(),
             epoch: None,
         }
     }
 
     pub(super) fn eligible(&self, row: usize) -> bool {
-        self.keys.iter().any(|k| k.row == row)
+        self.rows.iter().any(|key| key.row == row)
     }
 
-    pub(super) fn is_down(&self, row: usize) -> bool {
-        self.keys.iter().any(|k| k.row == row && k.down)
+    pub(super) fn trigger(
+        &mut self,
+        row: usize,
+        minimum: u32,
+        now: Instant,
+        interval: Duration,
+    ) -> Result<bool> {
+        let key = self
+            .rows
+            .iter_mut()
+            .find(|key| key.row == row)
+            .expect("only a configured repeat row can trigger a hold");
+        let i = usize::from(key.vk);
+        if self
+            .gate
+            .as_ref()
+            .is_some_and(|gate| gate.has_manual_input(&[key.vk]))
+        {
+            return Ok(false);
+        }
+        if self.down[i] {
+            if minimum > 0 && !self.target.sustained_renewal(key.vk, minimum)? {
+                return Ok(false);
+            }
+        } else if !self.target.sustained_down(key.vk, minimum)? {
+            return Ok(false);
+        }
+        self.down[i] = true;
+        self.due[i].get_or_insert(now + interval);
+        key.until = Some(now.max(Instant::now()) + MINIMUM_HOLD);
+        Ok(true)
     }
 
     pub(super) fn tick(
@@ -75,59 +81,80 @@ impl<'a, T: PressTarget> SustainedKeys<'a, T> {
         (enabled, epoch): (bool, u64),
         interval: Duration,
         slots: &[Slot],
-        independent: bool,
-        max_loops: i32,
     ) -> std::result::Result<Option<Instant>, RunFailure> {
         let changed = self.epoch.replace(epoch).is_some_and(|old| old != epoch);
+        let mut seen = [false; 255];
         let mut next: Option<Instant> = None;
-        for k in &mut self.keys {
-            let slot = &slots[k.row];
-            k.visited |= !matches!(slot.phase, Phase::Done);
-            let active =
-                enabled && k.visited && !(independent && reached_limit(max_loops, slot.completed));
-            let error = |error| RunFailure::Key {
-                index: k.row,
-                error,
-            };
+        let mut clear = [false; 255];
+        for key in &self.rows {
+            let i = usize::from(key.vk);
+            if seen[i] {
+                continue;
+            }
+            seen[i] = true;
             let manual = self
                 .gate
                 .as_ref()
-                .is_some_and(|g| g.has_manual_input(&[k.vk]));
-            if k.down && (!active || changed || manual) {
-                self.target.up(k.vk).map_err(error)?;
-                k.down = false;
-                k.due = now;
+                .is_some_and(|g| g.has_manual_input(&[key.vk]));
+            let owners = self
+                .rows
+                .iter()
+                .filter(|r| r.vk == key.vk && r.until.is_some());
+            let until = owners.clone().filter_map(|r| r.until).max();
+            // An already-due row renews before its own expiry, including
+            // exactly 1000 ms intervals.
+            let renewing = owners.clone().any(|r| {
+                let expiry = r.until.unwrap();
+                matches!(slots[r.row].phase, Phase::Ready(due) if due <= now && due <= expiry)
+                    || matches!(slots[r.row].phase, Phase::Cooldown(due) if due <= now && due <= expiry && slots.len() == 1)
+                    || matches!(slots[r.row].phase, Phase::ChordPress { interval_start } if interval_start <= expiry)
+            });
+            let active =
+                enabled && !changed && !manual && until.is_some_and(|at| at > now || renewing);
+            let error = |error| RunFailure::Key {
+                index: key.row,
+                error,
+            };
+            if self.down[i] && !active {
+                self.target.sustained_up(key.vk).map_err(error)?;
+                self.down[i] = false;
+                self.due[i] = None;
+                clear[i] = true;
             }
-            if !active {
+            if !active || !self.down[i] {
                 continue;
             }
-            if now >= k.due {
-                if !manual {
-                    if k.down {
-                        self.target.repeat_down(k.vk).map_err(error)?;
-                    } else {
-                        k.down = self.target.auto_down(k.vk).map_err(error)?;
-                    }
-                }
-                k.due = now
-                    + if k.down {
-                        interval
-                    } else {
-                        MANUAL_RETRY_INTERVAL
-                    };
+            if self.due[i].is_some_and(|due| due <= now) {
+                self.target.repeat_down(key.vk).map_err(error)?;
+                self.due[i] = Some(now + interval);
             }
-            let at = k.due.min(now + COMBO_SWITCH_CHECK_INTERVAL);
+            let expiry = until.unwrap();
+            let due = self.due[i].unwrap().min(if expiry <= now {
+                now + MANUAL_RETRY_INTERVAL
+            } else {
+                expiry
+            });
+            let at = due.min(now + COMBO_SWITCH_CHECK_INTERVAL);
             next = Some(next.map_or(at, |old| old.min(at)));
         }
+        for row in &mut self.rows {
+            if !enabled || changed || clear[usize::from(row.vk)] {
+                row.until = None;
+            }
+        }
         Ok(next)
+    }
+
+    pub(super) fn has_active_hold(&self) -> bool {
+        self.down.iter().any(|down| *down)
     }
 }
 
 impl<T: PressTarget> Drop for SustainedKeys<'_, T> {
     fn drop(&mut self) {
-        for k in &self.keys {
-            if k.down {
-                if let Err(error) = self.target.up(k.vk) {
+        for (vk, down) in self.down.iter().enumerate() {
+            if *down {
+                if let Err(error) = self.target.sustained_up(vk as u16) {
                     crate::logging::log_error("auto_repeat_release", &error);
                 }
             }

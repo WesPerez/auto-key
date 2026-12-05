@@ -10,6 +10,7 @@ pub(crate) struct Chord {
     position: usize,
     pressed: Vec<u16>,
     reserved: Vec<u16>,
+    borrowed: Vec<u16>,
     active: bool,
 }
 
@@ -30,7 +31,7 @@ impl Chord {
             .map(|&vk| (vk, optional(vk)))
             .chain(main.map(|vk| (vk, false)))
             .collect();
-        Self::try_reserve(gate, members, false)
+        Self::try_reserve(gate, members, false, main)
     }
 
     pub fn try_start_manual(
@@ -45,35 +46,54 @@ impl Chord {
             .chain([main])
             .map(|vk| (vk, optional(vk)))
             .collect();
-        Self::try_reserve(gate, members, true)
+        Self::try_reserve(gate, members, true, Some(main))
     }
 
-    fn try_reserve(gate: Arc<OutputGate>, members: Vec<(u16, bool)>, manual: bool) -> Option<Self> {
+    fn try_reserve(
+        gate: Arc<OutputGate>,
+        members: Vec<(u16, bool)>,
+        manual: bool,
+        main: Option<u16>,
+    ) -> Option<Self> {
         let mut seen = [false; 256];
         if members.iter().any(|&(vk, _)| {
             !(1..=254).contains(&vk) || std::mem::replace(&mut seen[usize::from(vk)], true)
         }) {
             return None;
         }
-        let reserved: Vec<_> = members
+        let mut reserved: Vec<_> = members
             .iter()
             .filter_map(|&(vk, optional)| (!optional).then_some(vk))
             .collect();
-        if !gate.reserve_chord(&reserved, manual) {
-            return None;
-        }
+        let borrowed = if manual {
+            if !gate.reserve_chord(&reserved, true) {
+                return None;
+            }
+            Vec::new()
+        } else {
+            gate.reserve_automatic_chord(&reserved, main)?
+        };
+        reserved.retain(|vk| !borrowed.contains(vk));
         Some(Self {
             gate,
             members,
             position: 0,
             pressed: Vec::new(),
             reserved,
+            borrowed,
             active: true,
         })
     }
 
     pub fn overlaps_manual_input(&self) -> bool {
         self.gate.has_manual_input(&self.reserved)
+            || (!self.borrowed.is_empty() && self.gate.has_manual_input(&self.borrowed))
+    }
+
+    pub(crate) fn next_is_borrowed(&self) -> bool {
+        self.members
+            .get(self.position)
+            .is_some_and(|(vk, _)| self.borrowed.contains(vk))
     }
 
     #[cfg(test)]
@@ -90,7 +110,7 @@ impl Chord {
             self.position += 1;
             if optional {
                 self.pulse(vk, send)?;
-            } else if send(vk)? {
+            } else if self.borrowed.contains(&vk) || send(vk)? {
                 self.pressed.push(vk);
             }
         }
@@ -142,7 +162,19 @@ impl Chord {
     pub fn release(&mut self, mut send: impl FnMut(u16) -> Result<()>) -> Result<()> {
         let mut failure = None;
         while let Some(vk) = self.pressed.pop() {
-            if let Err(error) = send(vk).or_else(|_| send(vk)) {
+            let result = if let Some(index) = self.borrowed.iter().position(|&key| key == vk) {
+                self.borrowed.swap_remove(index);
+                self.gate.auto_up(vk, || send(vk))
+            } else {
+                send(vk).or_else(|_| send(vk))
+            };
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        // A stop between members can leave a reserved borrow unvisited.
+        while let Some(vk) = self.borrowed.pop() {
+            if let Err(error) = self.gate.auto_up(vk, || send(vk)) {
                 failure.get_or_insert(error);
             }
         }

@@ -141,8 +141,23 @@ pub(crate) struct KeyboardTarget {
 }
 
 impl BoundWindow {
-    pub(crate) fn thread_id(&self) -> u32 {
-        self.thread_id
+    pub(crate) fn automatic_keyboard_target(&self) -> KeyboardTarget {
+        let root = HWND(self.hwnd as *mut _);
+        // GUI thread focus may still identify the bound control when another
+        // application is in the foreground. Never follow focus outside this root.
+        if let Some(focus) = self.foreground_keyboard_focus() {
+            if let Some(child) = self.keyboard_target(KeyboardFocus {
+                foreground: root,
+                active: root,
+                focused: focus.focused,
+            }) {
+                return child;
+            }
+        }
+        KeyboardTarget {
+            hwnd: root,
+            thread_id: self.thread_id,
+        }
     }
     pub(crate) fn send_repeat(&self, vk: u16, send: impl FnOnce() -> Result<()>) -> Result<bool> {
         self.key_presses.try_key_down(vk, 0, send)

@@ -1,4 +1,5 @@
 //! The current profile's manual repeat service. It is not an automation run.
+use crate::timer::HighResolutionTimer;
 use crate::{
     config::{Config, MAX_DELAY_MS, MIN_DELAY_MS},
     input,
@@ -13,11 +14,8 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HANDLE, WAIT_FAILED};
-use windows::Win32::System::Threading::{
-    CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
-};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 
 static THREAD: OnceLock<thread::Thread> = OnceLock::new();
 static INPUT_WAKE: OnceLock<Option<OwnedHandle>> = OnceLock::new();
@@ -49,20 +47,13 @@ pub fn wake() {
 
 // An interruptible high-resolution wait keeps the 20 ms cadence even when
 // Windows coalesces ordinary timeouts for a hidden or occluded process.
-fn wait_for_input_or_deadline(timer: Option<&OwnedHandle>, timeout: Duration) {
+fn wait_for_input_or_deadline(timer: Option<&HighResolutionTimer>, timeout: Duration) {
     if timeout.is_zero() {
         return;
     }
     if let (Some(timer), Some(Some(event))) = (timer, INPUT_WAKE.get()) {
-        let timer = HANDLE(timer.as_raw_handle());
-        let relative = -((timeout.as_nanos().div_ceil(100)) as i64);
-        unsafe {
-            if SetWaitableTimer(timer, &relative, 0, None, None, false).is_ok()
-                && WaitForMultipleObjects(&[HANDLE(event.as_raw_handle()), timer], false, 50)
-                    != WAIT_FAILED
-            {
-                return;
-            }
+        if timer.wait(timeout, Some(event)) {
+            return;
         }
     }
     thread::park_timeout(timeout);
@@ -96,7 +87,7 @@ fn plan(config: &Config) -> Vec<Key> {
         .enumerate()
         .filter_map(|(row, k)| {
             if !k.rapid_fire
-                || !k.combo_prefix.is_empty()
+                || !k.active_combo_prefix().is_empty()
                 || !(1..=254).contains(&k.vk_code)
                 || std::mem::replace(&mut seen[usize::from(k.vk_code)], true)
             {
@@ -417,16 +408,7 @@ fn run(
             .ok()
             .map(|h| OwnedHandle::from_raw_handle(h.0))
     });
-    let timer = unsafe {
-        CreateWaitableTimerExW(
-            None,
-            None,
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            TIMER_ALL_ACCESS.0,
-        )
-        .ok()
-        .map(|h| OwnedHandle::from_raw_handle(h.0))
-    };
+    let timer = HighResolutionTimer::new();
     while !stop.load(Ordering::Acquire) {
         let current = REVISION.load(Ordering::Acquire);
         if revision != current {
@@ -451,7 +433,7 @@ fn run(
                     .iter()
                     .enumerate()
                     .filter_map(|(row, k)| {
-                        if k.combo_prefix.is_empty()
+                        if k.active_combo_prefix().is_empty()
                             || !(1..=254).contains(&k.vk_code)
                             || std::mem::replace(&mut seen[usize::from(k.vk_code)], true)
                         {
@@ -929,6 +911,20 @@ mod tests {
             assert!(tick(200, &held).is_empty());
         }
     }
+    #[test]
+    fn disabling_a_configured_combo_uses_the_single_key_repeat_setting() {
+        let mut config = Config::default();
+        let row = &mut config.keys[0];
+        row.vk_code = 83;
+        row.rapid_fire = true;
+        row.combo_prefix = vec![65, 68, 71];
+        assert!(plan(&config).is_empty());
+        config.keys[0].combo_enabled = false;
+        assert_eq!(plan(&config), [Key { row: 0, vk: 83 }]);
+        config.keys[0].rapid_fire = false;
+        assert!(plan(&config).is_empty());
+    }
+
     #[test]
     fn checked_rows_deduplicate_one_key_without_requiring_auto_enable() {
         let key = |vk_code, enabled, rapid_fire| KeyConfig {

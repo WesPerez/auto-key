@@ -2,7 +2,8 @@ use anyhow::Result;
 use parking_lot::Mutex;
 
 struct State {
-    automatic_down: [bool; 256],
+    automatic_holds: [u16; 256],
+    sustained: [bool; 256],
     manual_hold: [bool; 256],
     manual_combo_intent: [u8; 256],
     chord_reserved: [bool; 256],
@@ -13,7 +14,8 @@ pub struct OutputGate(Mutex<State>);
 impl Default for OutputGate {
     fn default() -> Self {
         Self(Mutex::new(State {
-            automatic_down: [false; 256],
+            automatic_holds: [0; 256],
+            sustained: [false; 256],
             manual_hold: [false; 256],
             manual_combo_intent: [0; 256],
             chord_reserved: [false; 256],
@@ -26,7 +28,7 @@ impl OutputGate {
         let mut state = self.0.lock();
         if members.iter().copied().any(|vk| {
             let i = usize::from(vk);
-            state.automatic_down[i]
+            state.automatic_holds[i] != 0
                 || state.manual_hold[i]
                 || state.chord_reserved[i]
                 || (!manual && state.manual_combo_intent[i] != 0)
@@ -37,6 +39,37 @@ impl OutputGate {
             state.chord_reserved[usize::from(vk)] = true;
         }
         true
+    }
+
+    // A prefix can use an existing automatic down. A tapped main still needs
+    // its own edge unless another row is sustaining that key.
+    // Reserve the rest atomically so a blocked chord never partially acquires keys.
+    pub(crate) fn reserve_automatic_chord(
+        &self,
+        required: &[u16],
+        main: Option<u16>,
+    ) -> Option<Vec<u16>> {
+        let mut state = self.0.lock();
+        if required.iter().any(|&vk| {
+            let i = usize::from(vk);
+            state.manual_hold[i]
+                || state.manual_combo_intent[i] != 0
+                || state.chord_reserved[i]
+                || (Some(vk) == main && state.automatic_holds[i] != 0 && !state.sustained[i])
+        }) {
+            return None;
+        }
+        let mut borrowed = Vec::new();
+        for &vk in required {
+            let i = usize::from(vk);
+            if state.automatic_holds[i] != 0 {
+                state.automatic_holds[i] += 1;
+                borrowed.push(vk);
+            } else {
+                state.chord_reserved[i] = true;
+            }
+        }
+        Some(borrowed)
     }
 
     pub(crate) fn has_manual_input(&self, members: &[u16]) -> bool {
@@ -75,25 +108,82 @@ impl OutputGate {
     }
 
     pub fn auto_down(&self, vk: u16, send: impl FnOnce() -> Result<()>) -> Result<bool> {
+        self.claim_auto(vk, false, |held| {
+            if !held {
+                send()?;
+            }
+            Ok(true)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn sustained_down(&self, vk: u16, send: impl FnOnce() -> Result<()>) -> Result<bool> {
+        self.sustained_down_if(vk, |held| {
+            if !held {
+                send()?;
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn sustained_down_if(
+        &self,
+        vk: u16,
+        send: impl FnOnce(bool) -> Result<bool>,
+    ) -> Result<bool> {
+        self.claim_auto(vk, true, send)
+    }
+
+    fn claim_auto(
+        &self,
+        vk: u16,
+        sustained: bool,
+        send: impl FnOnce(bool) -> Result<bool>,
+    ) -> Result<bool> {
         let mut state = self.0.lock();
         let i = usize::from(vk);
-        if state.automatic_down[i]
-            || state.manual_hold[i]
+        if state.manual_hold[i]
             || state.manual_combo_intent[i] != 0
             || state.chord_reserved[i]
+            || (state.automatic_holds[i] != 0 && !state.sustained[i] && !sustained)
         {
             return Ok(false);
         }
-        send()?;
-        state.automatic_down[i] = true;
+        if !send(state.automatic_holds[i] != 0)? {
+            return Ok(false);
+        }
+        state.automatic_holds[i] += 1;
+        state.sustained[i] |= sustained;
         Ok(true)
     }
 
-    pub fn auto_up(&self, vk: u16, mut send: impl FnMut() -> Result<()>) -> Result<()> {
+    pub fn auto_up(&self, vk: u16, send: impl FnMut() -> Result<()>) -> Result<()> {
+        self.release_auto(vk, false, send)
+    }
+
+    pub fn sustained_up(&self, vk: u16, send: impl FnMut() -> Result<()>) -> Result<()> {
+        self.release_auto(vk, true, send)
+    }
+
+    fn release_auto(
+        &self,
+        vk: u16,
+        sustained: bool,
+        mut send: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let mut state = self.0.lock();
-        if !std::mem::take(&mut state.automatic_down[usize::from(vk)]) {
+        let i = usize::from(vk);
+        if state.automatic_holds[i] == 0 {
             return Ok(());
         }
+        if sustained {
+            state.sustained[i] = false;
+        }
+        state.automatic_holds[i] -= 1;
+        if state.automatic_holds[i] != 0 {
+            return Ok(());
+        }
+        state.sustained[i] = false;
         send().or_else(|_| send())
     }
 
@@ -101,7 +191,7 @@ impl OutputGate {
     pub fn repeat(&self, vk: u16, send: impl FnOnce() -> Result<bool>) -> Result<bool> {
         let state = self.0.lock();
         let i = usize::from(vk);
-        if !state.manual_hold[i] || state.automatic_down[i] || state.chord_reserved[i] {
+        if !state.manual_hold[i] || state.automatic_holds[i] != 0 || state.chord_reserved[i] {
             return Ok(false);
         }
         send()
@@ -111,6 +201,32 @@ impl OutputGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_sustained_hold_releases_only_after_the_last_auto_user() {
+        let gate = OutputGate::default();
+        let s = u16::from(b'S');
+        for owner_first in [false, true] {
+            assert!(gate.sustained_down(s, || Ok(())).unwrap());
+            assert!(gate.auto_down(s, || panic!("S is already down")).unwrap());
+            let mut released = 0;
+            let mut up = || {
+                released += 1;
+                Ok(())
+            };
+            if owner_first {
+                gate.sustained_up(s, &mut up).unwrap();
+                assert!(!gate.auto_down(s, || panic!("a tap is finishing")).unwrap());
+                gate.auto_up(s, &mut up).unwrap();
+            } else {
+                gate.auto_up(s, &mut up).unwrap();
+                gate.sustained_up(s, &mut up).unwrap();
+            }
+            assert_eq!(released, 1);
+            assert!(gate.reserve_chord(&[s], true));
+            gate.free_chord(&[s]);
+        }
+    }
 
     #[test]
     fn physical_hold_takes_over_after_pending_auto_release() {

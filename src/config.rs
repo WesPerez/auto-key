@@ -28,6 +28,7 @@ pub const MIN_WINDOW_HEIGHT: f32 = 470.0;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyConfig {
+    pub combo_enabled: bool,
     pub rapid_fire: bool,
     #[serde(alias = "IsEnabled")]
     pub enabled: bool,
@@ -48,6 +49,8 @@ pub struct KeyConfig {
 impl Default for KeyConfig {
     fn default() -> Self {
         Self {
+            // Older profiles applied every configured combo.
+            combo_enabled: true,
             rapid_fire: false,
             enabled: false,
             vk_code: 0,
@@ -61,6 +64,14 @@ impl Default for KeyConfig {
 }
 
 impl KeyConfig {
+    pub fn active_combo_prefix(&self) -> &[u16] {
+        if self.combo_enabled {
+            &self.combo_prefix
+        } else {
+            &[]
+        }
+    }
+
     pub fn sanitize_combo(&mut self) {
         if self.vk_code == 0 {
             self.combo_prefix.clear();
@@ -696,6 +707,7 @@ mod tests {
     fn sanitizes_invalid_values_without_disabling_rows() {
         let mut config = Config {
             keys: vec![KeyConfig {
+                combo_enabled: true,
                 rapid_fire: false,
                 enabled: true,
                 vk_code: 0,
@@ -744,6 +756,7 @@ mod tests {
             ..Config::default()
         };
         original.keys[11] = KeyConfig {
+            combo_enabled: true,
             rapid_fire: false,
             enabled: true,
             vk_code: 0x7B,
@@ -770,6 +783,7 @@ mod tests {
             .all(|slot| *slot == KeyConfig::default()));
 
         expanded.keys[19] = KeyConfig {
+            combo_enabled: true,
             rapid_fire: true,
             enabled: true,
             vk_code: 0x87,
@@ -781,6 +795,10 @@ mod tests {
         };
         expanded.rapid_interval_ms = 37;
         let mut previous_file = serde_json::to_value(&expanded).unwrap();
+        previous_file["keys"][19]
+            .as_object_mut()
+            .unwrap()
+            .remove("combo_enabled");
         previous_file["combo_gap_min_ms"] = 8.into();
         previous_file["combo_gap_max_ms"] = 19.into();
         let mut restored: Config = serde_json::from_value(previous_file).unwrap();
@@ -788,6 +806,11 @@ mod tests {
         assert_eq!(restored.keys, expanded.keys);
         assert_eq!(restored.rapid_interval_ms, 37);
         assert!(restored.validation_error().is_none());
+        restored.keys[19].combo_enabled = false;
+        let paused: Config =
+            serde_json::from_value(serde_json::to_value(&restored).unwrap()).unwrap();
+        assert_eq!(paused.keys[19], restored.keys[19]);
+        assert!(paused.keys[19].active_combo_prefix().is_empty());
     }
 
     #[test]

@@ -20,6 +20,7 @@ mod resident;
 mod single_instance;
 mod stealth;
 mod taskbar;
+mod timer;
 mod tray;
 mod window;
 

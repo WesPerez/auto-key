@@ -66,10 +66,10 @@ const STOP_RED: egui::Color32 = egui::Color32::from_rgb(162, 58, 64);
 const WARNING_ORANGE: egui::Color32 = egui::Color32::from_rgb(138, 75, 16);
 
 // Keep one vertical list. Only the surrounding controls and row spacing adapt.
-fn key_table_widths(available: f32) -> ([f32; 8], f32) {
-    let gap = 8.0;
-    let usable = available - gap * 7.0 - 3.0;
-    let shares = [0.05, 0.16, 0.17, 0.15, 0.15, 0.115, 0.105, 0.10];
+fn key_table_widths(available: f32) -> ([f32; 9], f32) {
+    let gap = 6.0;
+    let usable = available - gap * 8.0 - 3.0;
+    let shares = [0.045, 0.15, 0.18, 0.15, 0.15, 0.085, 0.085, 0.085, 0.07];
     (shares.map(|share| (usable * share).floor()), gap)
 }
 
@@ -1230,7 +1230,7 @@ impl AutoKeyApp {
                         .range(MIN_DELAY_MS..=MAX_DELAY_MS)
                         .speed(1),
                 )
-                .on_hover_text("当前配置所有手动连发键的补发间隔")
+                .on_hover_text("手动长按和自动长按时，重复发送按键或组合的间隔")
                 .changed()
             {
                 crate::resident::settings_changed();
@@ -1421,7 +1421,7 @@ impl AutoKeyApp {
                             .show(ui, |ui| {
                                 ui.label("按键");
                                 ui.label("最短间隔（秒）").on_hover_text(
-                                    "距离上次按下不足此间隔时，组合跳过该键，其余键照常发送。独立行仍按自己的延迟运行。0 表示不限。",
+                                    "距离上次按下不足此间隔时，本轮组合跳过该键。其他成员和独立行照常发送。0 表示不限。",
                                 );
                                 ui.end_row();
                                 for vk in keys.iter().copied().chain(Some(edit.trigger)) {
@@ -1474,6 +1474,7 @@ impl AutoKeyApp {
                     .filter(|row| row.vk_code == edit.trigger)
                 {
                     if row.combo_prefix.is_empty() && !keys.is_empty() {
+                        row.combo_enabled = true;
                         row.rapid_fire = true;
                     }
                     row.combo_prefix = keys;
@@ -1513,7 +1514,7 @@ impl AutoKeyApp {
                                 .keys
                                 .iter()
                                 .filter(|k| {
-                                    (k.rapid_fire || !k.combo_prefix.is_empty()) && k.vk_code != 0
+                                    (k.rapid_fire || !k.active_combo_prefix().is_empty()) && k.vk_code != 0
                                 })
                                 .count(),
                         )
@@ -1607,9 +1608,10 @@ impl AutoKeyApp {
                     let headers = [
                         "#",
                         "按键",
-                        "组合",
+                        "组合设置",
                         "基础延迟(ms)",
                         "随机范围(ms)",
+                        "组合",
                         "连发",
                         "启用",
                         "状态",
@@ -1637,6 +1639,7 @@ impl AutoKeyApp {
                                     egui::Label::new(
                                         egui::RichText::new(text).strong().size(12.0).color(
                                             match text {
+                                                "组合" => IRIS,
                                                 "连发" => MINT,
                                                 "启用" => ACCENT_BLUE_DARK,
                                                 _ => TEXT_SECONDARY,
@@ -1651,7 +1654,7 @@ impl AutoKeyApp {
                             for (index, key) in config.keys.iter().enumerate().take(KEY_SLOT_COUNT)
                             {
                                 let is_capturing = capturing == Some(index);
-                                let is_manual = (key.rapid_fire || !key.combo_prefix.is_empty())
+                                let is_manual = (key.rapid_fire || !key.active_combo_prefix().is_empty())
                                     && crate::resident::active(index);
                                 let is_auto = show_run_indicators
                                     && key_running.get(index).copied().unwrap_or(false);
@@ -1716,7 +1719,7 @@ impl AutoKeyApp {
                                         .range(MIN_DELAY_MS..=MAX_DELAY_MS)
                                         .speed(10),
                                 )
-                                .on_hover_text("自动调度的基础延迟。拖动调整，点击可输入毫秒数。");
+                                .on_hover_text("本行自动调度的基础周期，组合按整轮计算。拖动调整，点击可输入毫秒数。");
 
                                 let mut random_range = key.random_range;
                                 ui.add_sized(
@@ -1725,17 +1728,25 @@ impl AutoKeyApp {
                                         .range(0..=MAX_DELAY_MS)
                                         .speed(10),
                                 )
-                                .on_hover_text("自动调度的随机范围。拖动调整，点击可输入毫秒数。");
+                                .on_hover_text("本行自动周期的随机范围，会与全局随机延迟相加。拖动调整，点击可输入毫秒数。");
 
+                                let has_combo = !key.combo_prefix.is_empty();
+                                let mut combo = has_combo && key.combo_enabled;
+                                ui.add_enabled_ui(has_combo, |ui| {
+                                    mode_check(ui, widths[5], &mut combo, IRIS, PANEL_BG)
+                                })
+                                .inner
+                                .on_hover_text("勾选后使用已设组合，取消后只发送主键。自动调度下次启动时生效。")
+                                .on_disabled_hover_text("先在「组合设置」中添加前置键");
                                 let mut rapid_fire = key.rapid_fire;
-                                mode_check(ui, widths[5], &mut rapid_fire, MINT, MINT_SOFT)
+                                mode_check(ui, widths[6], &mut rapid_fire, MINT, MINT_SOFT)
                                     .on_hover_text(
-                                    "在绑定窗口按住此键时，按连发间隔补发组合。设有最短间隔的成员到期时短按一次。",
+                                    "自动每次触发主键至少按住1秒，再次触发会续期；组合前置键每轮短按释放。手动按住时按连发间隔补发，松开即停。",
                                 );
                                 let mut enabled = key.enabled;
                                 mode_check(
                                     ui,
-                                    widths[6],
+                                    widths[7],
                                     &mut enabled,
                                     ACCENT_BLUE,
                                     ACCENT_BLUE_SOFT,
@@ -1745,11 +1756,13 @@ impl AutoKeyApp {
                                     || random_range != key.random_range
                                     || enabled != key.enabled
                                     || rapid_fire != key.rapid_fire
+                                    || (has_combo && combo != key.combo_enabled)
                                 {
                                     edits.push((
                                         index,
                                         base_delay,
                                         random_range,
+                                        if has_combo { combo } else { key.combo_enabled },
                                         rapid_fire,
                                         enabled,
                                     ));
@@ -1763,7 +1776,7 @@ impl AutoKeyApp {
                                     ("○", TEXT_MUTED, "当前未发送")
                                 };
                                 ui.add_sized(
-                                    [widths[7], row_height],
+                                    [widths[8], row_height],
                                     egui::Label::new(
                                         egui::RichText::new(indicator).size(14.0).color(color),
                                     ),
@@ -1779,11 +1792,12 @@ impl AutoKeyApp {
                     }
                     if !edits.is_empty() {
                         let mut config = self.config.write();
-                        for (index, base_delay, random_range, rapid_fire, enabled) in edits {
+                        for (index, base_delay, random_range, combo_enabled, rapid_fire, enabled) in edits {
                             if let Some(key) = config.keys.get_mut(index) {
                                 key.base_delay = base_delay;
                                 key.random_range = random_range;
                                 key.enabled = enabled;
+                                key.combo_enabled = combo_enabled;
                                 key.rapid_fire = rapid_fire;
                             }
                         }

@@ -147,65 +147,68 @@ impl ManualReceiver<'_> {
     }
 }
 
-pub fn key_down(target: &BoundWindow, vk_code: u16) -> Result<()> {
-    send_key_event(target, vk_code, false)
+pub(crate) struct AutomaticReceiver {
+    hwnd: isize,
+    thread_id: u32,
 }
 
-pub(crate) fn background_repeat(target: &BoundWindow, vk: u16) -> Result<()> {
-    validate_vk(vk)?;
-    let flags = keyboard_flags(target.thread_id(), vk) | (1 << 30);
-    unsafe {
-        PostMessageW(
-            HWND(target.hwnd() as *mut _),
-            WM_KEYDOWN,
-            WPARAM(usize::from(vk)),
-            LPARAM(flags as isize),
-        )
-    }
-    .context("投递自动长按重复消息失败")
-}
-
-pub fn key_up(target: &BoundWindow, vk_code: u16) -> Result<()> {
-    send_key_event(target, vk_code, true)
-}
-
-fn send_key_event(target: &BoundWindow, vk_code: u16, is_key_up: bool) -> Result<()> {
-    validate_vk(vk_code)?;
-    post_window_event(target, vk_code, is_key_up)
-}
-
-fn post_window_event(target: &BoundWindow, vk_code: u16, is_key_up: bool) -> Result<()> {
-    if !target.validate() {
-        bail!("绑定窗口身份已变化或窗口已失效");
-    }
-    let hwnd = HWND(target.hwnd() as *mut _);
-    // SAFETY: hwnd is validated before use and the key message fields follow Win32 layout.
-    unsafe {
-        let scan_code = MapVirtualKeyW(vk_code as u32, MAPVK_VK_TO_VSC);
-        let mut bits = 1u32 | (scan_code << 16);
-        if is_extended_key(vk_code) {
-            bits |= 1 << 24;
+impl AutomaticReceiver {
+    pub(crate) fn for_run(target: &BoundWindow) -> Self {
+        let recipient = target.automatic_keyboard_target();
+        Self {
+            hwnd: recipient.hwnd.0 as isize,
+            thread_id: recipient.thread_id,
         }
+    }
 
-        if is_key_up {
-            bits |= (1 << 30) | (1 << 31);
-        }
-
-        let lparam = stealth::randomize_lparam(bits, is_key_up);
-
-        PostMessageW(
-            hwnd,
-            if is_key_up { WM_KEYUP } else { WM_KEYDOWN },
-            WPARAM(vk_code as usize),
-            LPARAM(lparam),
-        )
-        .context(if is_key_up {
-            "投递 KeyUp 失败"
+    pub(crate) fn down(&self, bound: &BoundWindow, vk: u16, held: bool) -> Result<()> {
+        let flags = keyboard_flags(self.thread_id, vk);
+        let lparam = if held {
+            flags as isize
         } else {
-            "投递 KeyDown 失败"
-        })?;
+            stealth::randomize_lparam(flags, false)
+        };
+        self.post(bound, vk, WM_KEYDOWN, lparam)
     }
-    Ok(())
+
+    pub(crate) fn repeat(&self, bound: &BoundWindow, vk: u16) -> Result<()> {
+        self.post(
+            bound,
+            vk,
+            WM_KEYDOWN,
+            (keyboard_flags(self.thread_id, vk) | (1 << 30)) as isize,
+        )
+    }
+
+    pub(crate) fn up(&self, bound: &BoundWindow, vk: u16) -> Result<()> {
+        self.post(
+            bound,
+            vk,
+            WM_KEYUP,
+            (keyboard_flags(self.thread_id, vk) | (3 << 30)) as isize,
+        )
+    }
+
+    fn post(&self, bound: &BoundWindow, vk: u16, message: u32, lparam: isize) -> Result<()> {
+        validate_vk(vk)?;
+        let recipient = KeyboardTarget {
+            hwnd: HWND(self.hwnd as *mut _),
+            thread_id: self.thread_id,
+        };
+        anyhow::ensure!(
+            bound.owns_keyboard_target(recipient),
+            "本次调度的接收窗口已失效，请重新启动调度"
+        );
+        unsafe {
+            PostMessageW(
+                recipient.hwnd,
+                message,
+                WPARAM(usize::from(vk)),
+                LPARAM(lparam),
+            )
+        }
+        .context("投递自动按键失败")
+    }
 }
 
 fn validate_vk(vk_code: u16) -> Result<()> {

@@ -2,6 +2,7 @@
   "keys": [
     {
       "enabled": true,
+      "combo_enabled": true,
       "rapid_fire": false,
       "vk_code": 83,
       "key_name": "S键",

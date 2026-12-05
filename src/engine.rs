@@ -1,6 +1,7 @@
 use crate::combo::Chord;
 use crate::config::{AppPreferences, Config, KeyConfig, KEY_SLOT_COUNT, MAX_DELAY_MS};
 use crate::output_gate::OutputGate;
+use crate::timer::HighResolutionTimer;
 use crate::{humanizer, input, window, AppCommand};
 use anyhow::{Context, Result};
 use parking_lot::{Mutex, RwLock};
@@ -18,6 +19,7 @@ use sustained::SustainedKeys;
 const BINDING_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const MANUAL_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 const COMBO_SWITCH_CHECK_INTERVAL: Duration = Duration::from_millis(20);
+const PRECISE_WAIT_WINDOW: Duration = Duration::from_millis(20);
 
 #[link(name = "winmm")]
 extern "system" {
@@ -126,6 +128,7 @@ struct RunKey {
 }
 
 struct RunBinding {
+    receiver: input::AutomaticReceiver,
     binding: Arc<window::WindowBinding>,
     snapshot: window::BindingSnapshot,
     output: Arc<OutputGate>,
@@ -214,6 +217,7 @@ fn run_engine(
             continue;
         }
         let run_binding = RunBinding {
+            receiver: input::AutomaticReceiver::for_run(binding_snapshot.target()),
             binding: bound_window.clone(),
             snapshot: binding_snapshot,
             output: output.clone(),
@@ -300,6 +304,37 @@ trait PressTarget {
     fn still_current(&self) -> bool;
     fn up(&self, vk: u16) -> Result<()>;
     fn auto_down(&self, vk: u16) -> Result<bool>;
+    fn sustained_down(&self, vk: u16, minimum: u32) -> Result<bool> {
+        match self.combo_gate() {
+            Some(gate) => gate.sustained_down_if(vk, |held| {
+                if held {
+                    self.sustained_renewal(vk, minimum)
+                } else {
+                    self.combo_down(vk, minimum)
+                }
+            }),
+            None => self.combo_down(vk, minimum),
+        }
+    }
+    fn sustained_renewal(&self, vk: u16, minimum: u32) -> Result<bool> {
+        if minimum == 0 {
+            Ok(true)
+        } else {
+            self.combo_down(vk, minimum)
+        }
+    }
+    fn sustained_up(&self, vk: u16) -> Result<()> {
+        match self.combo_gate() {
+            Some(gate) => {
+                let result = gate.sustained_up(vk, || self.combo_up(vk));
+                if gate.has_manual_input(&[vk]) {
+                    crate::resident::wake();
+                }
+                result
+            }
+            None => self.up(vk),
+        }
+    }
     fn combo_gate(&self) -> Option<Arc<OutputGate>>;
     fn combo_down(&self, vk: u16, interval_ms: u32) -> Result<bool>;
     fn combo_up(&self, vk: u16) -> Result<()>;
@@ -317,12 +352,29 @@ impl PressTarget for RunBinding {
             .auto_down(vk, || self.combo_down(vk, 0).map(|_| ()))
     }
 
+    fn sustained_down(&self, vk: u16, minimum: u32) -> Result<bool> {
+        self.output.sustained_down_if(vk, |held| {
+            self.binding.with_current_target(&self.snapshot, |target| {
+                self.snapshot.try_key_down(vk, minimum, || {
+                    if held {
+                        Ok(())
+                    } else {
+                        self.receiver.down(target, vk, true)
+                    }
+                })
+            })
+        })
+    }
+    fn sustained_renewal(&self, vk: u16, minimum: u32) -> Result<bool> {
+        self.binding.with_current_target(&self.snapshot, |_| {
+            self.snapshot.try_key_down(vk, minimum, || Ok(()))
+        })
+    }
+
     fn up(&self, vk: u16) -> Result<()> {
         // Release on the exact old target even if the selection changed. The input
         // layer still validates its identity, so it will not hit a reused HWND.
-        let result = self
-            .output
-            .auto_up(vk, || input::key_up(self.snapshot.target(), vk));
+        let result = self.output.auto_up(vk, || self.combo_up(vk));
         if self.output.has_manual_input(&[vk]) {
             crate::resident::wake();
         }
@@ -336,12 +388,12 @@ impl PressTarget for RunBinding {
     fn combo_down(&self, vk: u16, interval_ms: u32) -> Result<bool> {
         self.binding.with_current_target(&self.snapshot, |target| {
             self.snapshot
-                .try_key_down(vk, interval_ms, || input::key_down(target, vk))
+                .try_key_down(vk, interval_ms, || self.receiver.down(target, vk, false))
         })
     }
 
     fn combo_up(&self, vk: u16) -> Result<()> {
-        input::key_up(self.snapshot.target(), vk)
+        self.receiver.up(self.snapshot.target(), vk)
     }
 
     fn repeat_master_state(&self) -> (bool, u64) {
@@ -350,9 +402,8 @@ impl PressTarget for RunBinding {
 
     fn repeat_down(&self, vk: u16) -> Result<()> {
         self.binding.with_current_target(&self.snapshot, |target| {
-            self.snapshot
-                .try_key_down(vk, 0, || input::background_repeat(target, vk))
-                .map(|_| ())
+            // Repeats extend the existing hold without starting its cooldown again.
+            self.receiver.repeat(target, vk)
         })
     }
 }
@@ -365,8 +416,9 @@ struct ActiveChord {
 }
 
 enum ChordProgress {
-    Pending { sent_at: Option<Instant> },
-    Complete { last_down: Option<Instant> },
+    Pending,
+    Complete(Option<Instant>),
+    StartSustainedMain,
 }
 
 struct HeldKeys<'a, T: PressTarget> {
@@ -418,8 +470,8 @@ impl<'a, T: PressTarget> HeldKeys<'a, T> {
             return false;
         };
         let main = (!separate_main).then_some(key.vk_code);
-        let Some(chord) = Chord::try_start_automatic(gate, &key.combo_prefix, main, |vk| {
-            key.combo_min_interval_ms.contains_key(&vk)
+        let Some(chord) = Chord::try_start_automatic(gate, key.active_combo_prefix(), main, |vk| {
+            separate_main || key.combo_min_interval_ms.contains_key(&vk)
         }) else {
             return false;
         };
@@ -436,37 +488,24 @@ impl<'a, T: PressTarget> HeldKeys<'a, T> {
         let active = self.chords[index]
             .as_mut()
             .expect("starting phase has a reserved chord");
-        // The held main has its own repeat clock. Preserve its position in the
-        // configured sequence so the next prefix cycle does not start early.
         if active.chord.complete() && active.separate_main {
-            return Ok(ChordProgress::Complete {
-                last_down: Some(Instant::now()),
-            });
+            return Ok(ChordProgress::StartSustainedMain);
         }
-        let mut sent_at = None;
-        let mut next_gap_at = None;
+        if active.chord.next_is_borrowed() {
+            active.last_down = Some(Instant::now());
+        }
         let complete = active.chord.advance_if(|vk| {
             let interval = key.combo_min_interval_ms.get(&vk).copied().unwrap_or(0);
             let sent = self.target.combo_down(vk, interval)?;
-            sent_at = sent.then(Instant::now);
-            // A rate-limited prefix can join the sequence without adding a
-            // separate row delay to the main key's cadence.
-            if interval == 0 || vk == key.vk_code {
-                next_gap_at = sent_at;
+            if sent {
+                active.last_down = Some(Instant::now());
             }
             Ok(sent)
         })?;
-        if sent_at.is_some() {
-            active.last_down = sent_at;
-        }
         Ok(if complete && !active.separate_main {
-            ChordProgress::Complete {
-                last_down: active.last_down,
-            }
+            ChordProgress::Complete(active.last_down)
         } else {
-            ChordProgress::Pending {
-                sent_at: next_gap_at,
-            }
+            ChordProgress::Pending
         })
     }
 
@@ -505,7 +544,9 @@ impl<T: PressTarget> Drop for HeldKeys<'_, T> {
 #[derive(Clone, Copy)]
 enum Phase {
     Ready(Instant),
-    ChordPress(Instant),
+    ChordPress {
+        interval_start: Instant,
+    },
     Held {
         release_due: Instant,
         interval_start: Instant,
@@ -515,11 +556,11 @@ enum Phase {
 }
 
 impl Phase {
-    fn next_event(self, vk_is_held: bool) -> Option<(Instant, u8)> {
+    fn next_event(self, now: Instant, vk_is_held: bool) -> Option<(Instant, u8)> {
         match self {
             Self::Held { release_due, .. } => Some((release_due, 0)),
             Self::Cooldown(due) => Some((due, 1)),
-            Self::ChordPress(due) => Some((due, 2)),
+            Self::ChordPress { .. } => Some((now, 2)),
             Self::Ready(due) if !vk_is_held => Some((due, 3)),
             _ => None,
         }
@@ -595,6 +636,7 @@ fn run_scheduled_events<T: PressTarget>(
     let mut completed_cycles = 0u32;
     let mut cycle_pressed = false;
     let mut sustain = SustainedKeys::new(held.target, keys);
+    let timer = HighResolutionTimer::new();
     let repeat_interval = Duration::from_millis(
         config
             .rapid_interval_ms
@@ -618,14 +660,8 @@ fn run_scheduled_events<T: PressTarget>(
         }
 
         let (master_enabled, master_epoch) = held.target.repeat_master_state();
-        let repeat_due = sustain.tick(
-            now,
-            (master_enabled, master_epoch),
-            repeat_interval,
-            &slots,
-            independent,
-            config.max_loops,
-        )?;
+        let repeat_due =
+            sustain.tick(now, (master_enabled, master_epoch), repeat_interval, &slots)?;
         let mut chord_in_progress = false;
         for (index, slot) in slots.iter_mut().enumerate() {
             let Some(active) = &held.chords[index] else {
@@ -655,8 +691,10 @@ fn run_scheduled_events<T: PressTarget>(
             .enumerate()
             .filter_map(|(index, slot)| {
                 let vk = usize::from(keys[index].config.vk_code);
+                let held_by_tap =
+                    held.slots[vk].is_some() && !(master_enabled && sustain.eligible(index));
                 slot.phase
-                    .next_event(held.slots[vk].is_some())
+                    .next_event(now, held_by_tap)
                     .map(|(deadline, priority)| (deadline, priority, index))
             })
             .min_by_key(|&(deadline, priority, index)| {
@@ -666,6 +704,19 @@ fn run_scheduled_events<T: PressTarget>(
                 (ready_priority, deadline, index)
             });
         let Some((due, _, index)) = next else {
+            if sustain.has_active_hold() {
+                match wait_for_control(
+                    commands,
+                    repeat_due.map_or(COMBO_SWITCH_CHECK_INTERVAL, |due| {
+                        due.saturating_duration_since(Instant::now())
+                    }),
+                    held.target,
+                    timer.as_ref(),
+                ) {
+                    Control::Continue => continue,
+                    control => return Ok(control),
+                }
+            }
             return Ok(Control::Continue);
         };
         if due > now {
@@ -680,6 +731,7 @@ fn run_scheduled_events<T: PressTarget>(
                 commands,
                 deadline.saturating_duration_since(Instant::now()),
                 held.target,
+                timer.as_ref(),
             ) {
                 Control::Continue => continue,
                 control => return Ok(control),
@@ -691,24 +743,45 @@ fn run_scheduled_events<T: PressTarget>(
         let slot = &mut slots[index];
         match slot.phase {
             Phase::Ready(scheduled_due) => {
-                let separate_main = master_enabled && sustain.eligible(index);
-                let combo = master_enabled && !key.config.combo_prefix.is_empty();
-                if combo && held.start_chord(index, &key.config, master_epoch, separate_main) {
-                    // Schedule every chord key separately so commands and other
-                    // independent rows can advance during its random gaps.
-                    slot.phase = Phase::ChordPress(now);
+                let sustained = master_enabled && sustain.eligible(index);
+                let combo = master_enabled && !key.config.active_combo_prefix().is_empty();
+                let interval_start = if independent { scheduled_due } else { now };
+                let minimum = if combo {
+                    key.config
+                        .combo_min_interval_ms
+                        .get(&vk)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if combo && held.start_chord(index, &key.config, master_epoch, sustained) {
+                    slot.phase = Phase::ChordPress { interval_start };
                 } else if !combo
-                    && (separate_main && sustain.is_down(index)
-                        || !separate_main
+                    && (sustained
+                        && sustain
+                            .trigger(index, minimum, now, repeat_interval)
+                            .map_err(|error| RunFailure::Key { index, error })?
+                        || !sustained
                             && held
                                 .down(index, vk)
                                 .map_err(|error| RunFailure::Key { index, error })?)
                 {
                     cycle_pressed |= !independent;
-                    slot.phase = Phase::Held {
-                        release_due: Instant::now() + press_duration(),
-                        interval_start: if independent { scheduled_due } else { now },
-                    };
+                    if sustained {
+                        finish_press(config, key, key_running, slot, interval_start);
+                        if !independent
+                            && index + 1 == keys.len()
+                            && reached_limit(config.max_loops, completed_cycles.saturating_add(1))
+                        {
+                            slot.phase = Phase::Cooldown(Instant::now());
+                        }
+                    } else {
+                        slot.phase = Phase::Held {
+                            release_due: Instant::now() + press_duration(),
+                            interval_start,
+                        };
+                    }
                 } else if independent {
                     slot.phase = Phase::Ready(now + MANUAL_RETRY_INTERVAL);
                 } else {
@@ -717,50 +790,72 @@ fn run_scheduled_events<T: PressTarget>(
                     slot.phase = Phase::Cooldown(now);
                 }
             }
-            Phase::ChordPress(_) => {
+            Phase::ChordPress { interval_start } => {
                 let progress = held
                     .advance_chord(index, &key.config)
                     .map_err(|error| RunFailure::Key { index, error })?;
-                slot.phase = match progress {
-                    ChordProgress::Pending { sent_at } => {
-                        let next = sent_at.map_or(now, |at| at + calculate_delay(config, key));
-                        Phase::ChordPress(next)
-                    }
-                    ChordProgress::Complete {
-                        last_down: Some(at),
-                    } => {
-                        cycle_pressed |= !independent;
-                        // A skipped final member does not reset the interval.
-                        Phase::Held {
-                            release_due: at + press_duration(),
-                            interval_start: at,
-                        }
-                    }
-                    ChordProgress::Complete { last_down: None } => {
-                        held.up(index, vk)
+                let last_down = match progress {
+                    // Advance the batch one key at a time so stop and binding
+                    // commands can still interrupt it.
+                    ChordProgress::Pending => continue,
+                    ChordProgress::Complete(last_down) => last_down,
+                    ChordProgress::StartSustainedMain => {
+                        let minimum = key
+                            .config
+                            .combo_min_interval_ms
+                            .get(&vk)
+                            .copied()
+                            .unwrap_or(0);
+                        let triggered = sustain
+                            .trigger(index, minimum, now, repeat_interval)
                             .map_err(|error| RunFailure::Key { index, error })?;
-                        if independent {
-                            Phase::Ready(now + MANUAL_RETRY_INTERVAL)
+                        if triggered {
+                            Some(now)
                         } else {
-                            Phase::Cooldown(now)
+                            held.chords[index].as_ref().unwrap().last_down
                         }
                     }
                 };
+                if let Some(at) = last_down {
+                    cycle_pressed |= !independent;
+                    slot.phase = Phase::Held {
+                        release_due: at + press_duration(),
+                        interval_start,
+                    };
+                } else {
+                    held.up(index, vk)
+                        .map_err(|error| RunFailure::Key { index, error })?;
+                    slot.phase = if independent {
+                        Phase::Ready(now + MANUAL_RETRY_INTERVAL)
+                    } else {
+                        Phase::Cooldown(now)
+                    };
+                }
             }
             Phase::Held { interval_start, .. } => {
                 held.up(index, vk)
                     .map_err(|error| RunFailure::Key { index, error })?;
                 finish_press(config, key, key_running, slot, interval_start);
+                if !independent
+                    && index + 1 == keys.len()
+                    && reached_limit(config.max_loops, completed_cycles.saturating_add(1))
+                {
+                    slot.phase = Phase::Cooldown(Instant::now());
+                }
             }
-            Phase::Cooldown(_) => {
+            Phase::Cooldown(scheduled_due) => {
                 set_key_running(key_running, key.index, false);
                 slot.phase = Phase::Done;
-                let mut next_ready = Instant::now();
+                let mut next_ready = if keys.len() == 1 {
+                    scheduled_due
+                } else {
+                    Instant::now()
+                };
                 let next_index = if index + 1 == keys.len() {
                     if cycle_pressed {
                         completed_cycles = completed_cycles.saturating_add(1);
                         if reached_limit(config.max_loops, completed_cycles) {
-                            return Ok(Control::Continue);
+                            continue;
                         }
                     } else {
                         // Every key was busy. Wait before rechecking instead
@@ -821,7 +916,18 @@ fn wait_for_control(
     commands: &Receiver<AppCommand>,
     duration: Duration,
     target: &impl PressTarget,
+    timer: Option<&HighResolutionTimer>,
 ) -> Control {
+    // Channel timeouts may round a 20 ms repeat up to two Windows timer ticks.
+    // Keep long waits interruptible; use the timer only for the final short wait.
+    let mut duration = duration;
+    if let Some(timer) = timer {
+        if duration > PRECISE_WAIT_WINDOW {
+            duration -= PRECISE_WAIT_WINDOW;
+        } else if timer.wait(duration, None) {
+            return queued_control(commands, target);
+        }
+    }
     match commands.recv_timeout(duration) {
         Ok(AppCommand::Start) | Err(RecvTimeoutError::Timeout) => Control::Continue,
         Ok(AppCommand::BindingChanged) if target.still_current() => Control::Continue,
@@ -1012,60 +1118,253 @@ mod tests {
     }
 
     #[test]
-    fn sustained_main_yields_to_manual_and_releases_when_finite_row_finishes() {
+    fn repeated_triggers_extend_one_hold_and_stop_releases_it() {
+        let target = FakeTarget {
+            gate: Some(Arc::new(OutputGate::default())),
+            ..Default::default()
+        };
+        let mut keys = test_keys(&[83], 100);
+        keys[0].config.rapid_fire = true;
+        let mut holds = SustainedKeys::new(&target, &keys);
+        let start = Instant::now();
+        let interval = Duration::from_millis(20);
+        let mut slots = [Slot {
+            phase: Phase::Ready(start),
+            completed: 0,
+        }];
+        assert!(holds.trigger(0, 0, start, interval).unwrap());
+        holds
+            .tick(start + interval, (true, 0), interval, &slots)
+            .unwrap();
+        // Exactly 1000 ms is renewed before the expiry is allowed to release.
+        slots[0].phase = Phase::Ready(start + Duration::from_secs(1));
+        holds
+            .tick(start + Duration::from_secs(1), (true, 0), interval, &slots)
+            .unwrap();
+        assert!(holds
+            .trigger(0, 0, start + Duration::from_secs(1), interval)
+            .unwrap());
+        slots[0].phase = Phase::Done;
+        holds
+            .tick(
+                start + Duration::from_millis(1999),
+                (true, 0),
+                interval,
+                &slots,
+            )
+            .unwrap();
+        assert!(!target.events.lock().iter().any(|&(_, down)| !down));
+        holds
+            .tick(start + Duration::from_secs(2), (true, 0), interval, &slots)
+            .unwrap();
+        assert_eq!(
+            target
+                .events
+                .lock()
+                .iter()
+                .filter(|&&(vk, down)| vk == 83 && !down)
+                .count(),
+            1
+        );
+        assert!(holds
+            .trigger(0, 0, start + Duration::from_secs(3), interval)
+            .unwrap());
+        holds
+            .tick(
+                start + Duration::from_millis(3001),
+                (false, 1),
+                interval,
+                &slots,
+            )
+            .unwrap();
+        assert!(!holds.has_active_hold());
+    }
+
+    #[test]
+    fn finite_repeat_finishes_after_its_one_second_hold_without_waiting_the_next_cycle() {
+        for independent_loop in [true, false] {
+            let (_commands, queue) = channel();
+            let target = FakeTarget {
+                gate: Some(Arc::new(OutputGate::default())),
+                master: Mutex::new((true, 0)),
+                ..Default::default()
+            };
+            let mut keys = test_keys(&[83], 50_000);
+            keys[0].config.rapid_fire = true;
+            let config = Config {
+                independent_loop,
+                max_loops: 1,
+                global_random_delay: 0,
+                ..Config::default()
+            };
+            let start = Instant::now();
+            let outcome = run_schedule(
+                &queue,
+                &config,
+                &keys,
+                &RwLock::new(vec![false; KEY_SLOT_COUNT]),
+                &target,
+                || Duration::ZERO,
+            );
+            assert_eq!(outcome.control, Control::Continue);
+            assert!(outcome.failure.is_none());
+            assert!(start.elapsed() >= Duration::from_secs(1));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            let events = target.events.lock();
+            assert_eq!(events.iter().filter(|&&(_, down)| !down).count(), 1);
+            assert_eq!(events.last(), Some(&(83, false)));
+        }
+    }
+
+    #[test]
+    fn shared_holds_keep_repeating_until_the_last_rows_deadline() {
+        let target = FakeTarget {
+            gate: Some(Arc::new(OutputGate::default())),
+            ..Default::default()
+        };
+        let mut keys = test_keys(&[83, 83], 100);
+        for key in &mut keys {
+            key.config.rapid_fire = true;
+        }
+        let mut holds = SustainedKeys::new(&target, &keys);
+        let start = Instant::now();
+        let interval = Duration::from_millis(20);
+        let slots = [
+            Slot {
+                phase: Phase::Done,
+                completed: 1,
+            },
+            Slot {
+                phase: Phase::Done,
+                completed: 1,
+            },
+        ];
+        holds.trigger(0, 0, start, interval).unwrap();
+        holds
+            .trigger(1, 0, start + Duration::from_millis(500), interval)
+            .unwrap();
+        holds
+            .tick(
+                start + Duration::from_millis(1000),
+                (true, 0),
+                interval,
+                &slots,
+            )
+            .unwrap();
+        assert!(holds.has_active_hold());
+        holds
+            .tick(
+                start + Duration::from_millis(1500),
+                (true, 0),
+                interval,
+                &slots,
+            )
+            .unwrap();
+        assert_eq!(*target.events.lock(), [(83, true), (83, true), (83, false)]);
+    }
+
+    #[test]
+    fn manual_prefix_input_does_not_release_a_held_main() {
         let gate = Arc::new(OutputGate::default());
         let target = FakeTarget {
             gate: Some(gate.clone()),
             ..Default::default()
         };
-        let mut keys = test_keys(&[83], 1000);
+        let mut keys = test_keys(&[83], 100);
         keys[0].config.rapid_fire = true;
+        keys[0].config.combo_prefix = vec![65, 68];
         let mut holds = SustainedKeys::new(&target, &keys);
         let start = Instant::now();
-        let mut slot = Slot {
-            phase: Phase::Ready(start),
-            completed: 0,
-        };
-        let mut tick = |ms, enabled, epoch, slot: &Slot| {
-            holds
-                .tick(
-                    start + Duration::from_millis(ms),
-                    (enabled, epoch),
-                    Duration::from_millis(20),
-                    std::slice::from_ref(slot),
-                    true,
-                    2,
-                )
-                .unwrap()
-        };
-        tick(0, true, 0, &slot);
-        tick(20, true, 0, &slot);
+        let interval = Duration::from_millis(20);
+        let slots = [Slot {
+            phase: Phase::Done,
+            completed: 1,
+        }];
+        holds.trigger(0, 0, start, interval).unwrap();
+        gate.manual(65, true);
+        holds
+            .tick(start + interval, (true, 0), interval, &slots)
+            .unwrap();
+        assert_eq!(*target.events.lock(), [(83, true), (83, true)]);
         gate.manual(83, true);
-        tick(25, true, 0, &slot);
-        tick(50, true, 0, &slot);
-        gate.manual(83, false);
-        tick(75, true, 0, &slot);
-        tick(80, false, 1, &slot);
-        tick(90, true, 2, &slot);
-        slot.completed = 2;
-        tick(95, true, 2, &slot);
-        drop(holds);
+        holds
+            .tick(start + interval * 2, (true, 0), interval, &slots)
+            .unwrap();
+        assert_eq!(target.events.lock().last(), Some(&(83, false)));
+    }
+
+    #[test]
+    fn disabled_combo_sends_only_the_main_and_does_not_reserve_its_saved_keys() {
+        let (_commands, rx) = channel();
+        let target = FakeTarget {
+            gate: Some(Arc::new(OutputGate::default())),
+            master: Mutex::new((true, 0)),
+            ..Default::default()
+        };
+        let config = Config {
+            max_loops: 1,
+            ..Config::default()
+        };
+        let mut keys = test_keys(&[83, 65], 100);
+        keys[0].config.combo_prefix = vec![65, 68, 71];
+        keys[0].config.combo_min_interval_ms.insert(83, 10_000);
+        keys[0].config.combo_enabled = false;
+        let result = run_schedule(
+            &rx,
+            &config,
+            &keys,
+            &RwLock::new(vec![false; KEY_SLOT_COUNT]),
+            &target,
+            || Duration::ZERO,
+        );
+        assert!(result.failure.is_none());
         assert_eq!(
             *target.events.lock(),
-            [
-                (83, true),
-                (83, true),
-                (83, false),
-                (83, true),
-                (83, false),
-                (83, true),
-                (83, false)
-            ]
+            [(83, true), (83, false), (65, true), (65, false)]
+        );
+        for row in &mut keys {
+            row.config.rapid_fire = true;
+        }
+        let sustained = SustainedKeys::new(&target, &keys);
+        assert!(sustained.eligible(0));
+        assert!(sustained.eligible(1));
+        keys[0].config.combo_enabled = true;
+        let sustained = SustainedKeys::new(&target, &keys);
+        assert!(sustained.eligible(0));
+        assert!(sustained.eligible(1));
+    }
+
+    #[test]
+    fn a_tapped_combo_uses_a_prefix_already_down_on_an_ordinary_row() {
+        let a = u16::from(b'A');
+        let s = u16::from(b'S');
+        let target = FakeTarget {
+            gate: Some(Arc::new(OutputGate::default())),
+            ..Default::default()
+        };
+        let mut keys = test_keys(&[s], 100);
+        keys[0].config.combo_prefix = vec![a];
+        assert!(target.auto_down(a).unwrap());
+        let mut held = HeldKeys::new(&target, 1);
+        assert!(held.start_chord(0, &keys[0].config, 0, false));
+        target.up(a).unwrap();
+        assert!(matches!(
+            held.advance_chord(0, &keys[0].config).unwrap(),
+            ChordProgress::Pending
+        ));
+        assert!(matches!(
+            held.advance_chord(0, &keys[0].config).unwrap(),
+            ChordProgress::Complete(Some(_))
+        ));
+        held.up(0, s).unwrap();
+        assert_eq!(
+            *target.events.lock(),
+            [(a, true), (s, true), (s, false), (a, false)]
         );
     }
 
     #[test]
-    fn auto_chord_leaves_its_gap_free_for_unrelated_rows() {
+    fn unrelated_rows_run_while_the_chord_is_held() {
         let (_commands, rx) = channel();
         let target = FakeTarget {
             gate: Some(Arc::new(OutputGate::default())),
@@ -1087,7 +1386,7 @@ mod tests {
             &keys,
             &RwLock::new(vec![false; KEY_SLOT_COUNT]),
             &target,
-            || Duration::ZERO,
+            || Duration::from_millis(15),
         );
         assert_eq!(outcome.control, Control::Continue);
         assert!(outcome.failure.is_none());
@@ -1095,21 +1394,21 @@ mod tests {
             *target.events.lock(),
             [
                 (65, true),
-                (88, true),
-                (88, false),
                 (68, true),
                 (71, true),
                 (83, true),
+                (88, true),
                 (83, false),
                 (71, false),
                 (68, false),
                 (65, false),
+                (88, false),
             ]
         );
     }
 
     #[test]
-    fn automatic_combo_uses_its_row_delay_between_every_key_and_next_cycle() {
+    fn automatic_combo_uses_one_row_delay_per_cycle() {
         let _guard = humanizer::TEST_LOCK.lock();
         humanizer::reset();
         humanizer::set_timing_variation_level(0);
@@ -1146,13 +1445,13 @@ mod tests {
                 .filter_map(|&(vk, down)| down.then_some(vk))
                 .collect();
             assert_eq!(pressed, [65, 68, 71, 83, 65, 68, 71, 83]);
-            for (index, times) in target.down_times.lock().windows(2).enumerate() {
-                let actual = times[1] - times[0];
+            let times = target.down_times.lock();
+            let delay = Duration::from_millis(delay_ms.into());
+            for (vk, pair) in pressed[..4].iter().zip(times[..4].iter().zip(&times[4..])) {
+                let actual = *pair.1 - *pair.0;
                 assert!(
-                    actual >= Duration::from_millis(delay_ms.into()),
-                    "independent_loop={independent_loop}, {} to {} waited {actual:?}",
-                    pressed[index],
-                    pressed[index + 1]
+                    actual >= delay * 3 / 4 && actual < delay * 2,
+                    "independent_loop={independent_loop}, {vk} repeated after {actual:?}"
                 );
             }
         }
@@ -1314,11 +1613,11 @@ mod tests {
         assert!(held.start_chord(0, &keys[0].config, 0, false));
         assert!(matches!(
             held.advance_chord(0, &keys[0].config).unwrap(),
-            ChordProgress::Pending { sent_at: None }
+            ChordProgress::Pending
         ));
         assert!(matches!(
             held.advance_chord(0, &keys[0].config).unwrap(),
-            ChordProgress::Complete { last_down: Some(_) }
+            ChordProgress::Complete(Some(_))
         ));
         held.up(0, S).unwrap();
         assert_eq!(*target.events.lock(), [(S, true), (S, false)]);
@@ -1363,7 +1662,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_combo_interrupts_an_automatic_combo_waiting_for_its_next_member() {
+    fn manual_combo_takes_over_a_conflicting_held_automatic_combo() {
         let (commands, rx) = channel();
         let (downs, down_events) = channel();
         let (ups, up_events) = channel();
@@ -1389,20 +1688,33 @@ mod tests {
                 &keys,
                 &RwLock::new(vec![false; KEY_SLOT_COUNT]),
                 worker_target.as_ref(),
-                || Duration::ZERO,
+                || Duration::from_secs(30),
             )
         });
 
-        down_events.recv_timeout(Duration::from_secs(2)).unwrap();
-        // The trigger differs from the automatic row, and G is reserved by
-        // the automatic chord even though that row has yet to press it.
+        for _ in 0..4 {
+            down_events.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        // The trigger differs from the automatic row but shares G.
         gate.manual_combo_intent(&[71], 88, true);
-        assert_eq!(up_events.recv_timeout(Duration::from_secs(2)).unwrap(), 65);
+        assert_eq!(up_events.recv_timeout(Duration::from_secs(2)).unwrap(), 83);
         commands.send(AppCommand::Stop).unwrap();
         let outcome = worker.join().unwrap();
         assert_eq!(outcome.control, Control::Stop);
         assert!(outcome.failure.is_none());
-        assert_eq!(*target.events.lock(), [(65, true), (65, false)]);
+        assert_eq!(
+            *target.events.lock(),
+            [
+                (65, true),
+                (68, true),
+                (71, true),
+                (83, true),
+                (83, false),
+                (71, false),
+                (68, false),
+                (65, false),
+            ]
+        );
         assert!(Chord::try_start_manual(gate.clone(), &[71], 88, |_| false).is_some());
         assert!(Chord::try_start(gate.clone(), &[65, 68, 71], 83).is_none());
         gate.manual_combo_intent(&[71], 88, false);
@@ -1488,7 +1800,10 @@ mod tests {
             tx.send(AppCommand::BindingChanged).unwrap();
             assert_eq!(queued_control(&rx, &target), expected);
             tx.send(AppCommand::BindingChanged).unwrap();
-            assert_eq!(wait_for_control(&rx, Duration::ZERO, &target), expected);
+            assert_eq!(
+                wait_for_control(&rx, Duration::ZERO, &target, None),
+                expected
+            );
         }
     }
 

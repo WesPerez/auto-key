@@ -228,7 +228,7 @@ fn check_layout(size: egui::Vec2, scale: f32) -> bool {
         })
         .filter(|(rect, _)| rect.center().y >= first.top())
         .collect::<Vec<_>>();
-    assert_eq!(boxes.len(), KEY_SLOT_COUNT * 2, "{size}");
+    assert_eq!(boxes.len(), KEY_SLOT_COUNT * 3, "{size}");
     boxes.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
 
     let mut row_bounds = Rect::NOTHING;
@@ -269,7 +269,7 @@ fn check_layout(size: egui::Vec2, scale: f32) -> bool {
             row = row.union(text.rect);
         }
         let mut row_boxes = boxes.iter().filter(|(rect, _)| in_row(*rect));
-        for expected in [index % 2 == 0, index < 4] {
+        for expected in [false, index % 2 == 0, index < 4] {
             let (rect, checked) = row_boxes.next().expect("missing row checkbox");
             assert_eq!(*checked, expected, "{size}: row {} checkbox", index + 1);
             assert!(
@@ -515,7 +515,7 @@ fn saves_and_removes_an_ordered_combo_from_its_trigger_row() {
     layout.click(interval);
     layout.frame(vec![egui::Event::Text("20".to_owned())]);
     let edited = layout.stable_frame();
-    let saved = layout.click(find(&edited, "保存组合"));
+    layout.click(find(&edited, "保存组合"));
     assert_eq!(
         layout.app.config.read().keys[row].combo_prefix,
         [65, 68, 71]
@@ -526,6 +526,39 @@ fn saves_and_removes_an_ordered_combo_from_its_trigger_row() {
     );
     assert!(layout.app.config.read().keys[row].rapid_fire);
 
+    let saved = layout.stable_frame();
+    let nodes = &saved
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes;
+    let toggle = nodes
+        .iter()
+        .filter_map(|(_, node)| {
+            if node.role() != egui::accesskit::Role::CheckBox {
+                return None;
+            }
+            let rect = node.bounds()?;
+            let center = pos2(
+                (rect.x0 + rect.x1) as f32 / 2.0,
+                (rect.y0 + rect.y1) as f32 / 2.0,
+            );
+            ((center.y - trigger_y).abs() < 2.0).then_some(center)
+        })
+        .min_by(|a, b| a.x.total_cmp(&b.x))
+        .unwrap();
+    for enabled in [false, true] {
+        layout.click(toggle);
+        let config = layout.app.config.read();
+        assert_eq!(config.keys[row].combo_enabled, enabled);
+        assert_eq!(config.keys[row].combo_prefix, [65, 68, 71]);
+        assert_eq!(
+            config.keys[row].combo_min_interval_ms.get(&71),
+            Some(&20_000)
+        );
+        assert!(config.keys[row].rapid_fire);
+    }
     let reopened = layout.click(find(&saved, "A → D → G → S"));
     find(&reopened, "20");
     let cleared = layout.click(find(&reopened, "清空"));
