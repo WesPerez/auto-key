@@ -2,6 +2,8 @@
 
 审查日期：2026-12-05（北京时间）。行为基线：`d7ddec7`。本次只增加隔离诊断测试和报告，发布版行为没有改变。
 
+用户随后确认 UU 与 VMware 两处都出现过，并要求后续仅从两项目源码和调用链分析，不继续真实环境检测。
+
 ## 结论与证据边界
 
 **已复现一个实际配置会触发的跨项目冲突：TinyMouseMacro 的切屏方案会注入单独左 Alt，而当前 AutoKey 将这一输入视为启停命令。** 隔离实验经过真实键盘处理函数、动作分发和真实调度引擎，证实这类输入能停止正在运行的调度。
@@ -25,6 +27,15 @@
 4. `src/hook.rs::handle_keyboard` 识别 `LLKHF_INJECTED`，但仍为注入左 Alt 建立手势。`KeyboardState::alt_up` 检查按下／松开同源、无其他输入、前台仍属同一进程；没有排除 TinyMouseMacro 的来源标记。
 5. 当上述条件成立时，`finish_alt` 发送 `HookAction::Toggle`，`HookAction::dispatch` 发送 `AppCommand::ToggleRunning`。
 6. 调度运行期间，`src/engine.rs::queued_control` 或 `wait_for_control` 接收该命令后调用 `alt_stop`，记录 `source=left_alt result=stop_requested` 并返回 `Control::Stop`。
+
+还有两个加强该解释的实现细节：
+
+- `MainForm.RunWithCancellationAsync` 会等触发宏的 Shift 等修饰键实际松开，`MacroExecutor.EnsureModifiersReleased` 又在发送前检查修饰键。因此“Shift+Z 触发方案”并不意味着回放的是 Shift+Alt；最终回放的恰是 AutoKey 用于启停的单独左 Alt。
+- `DesktopSwitcher.IsRemoteProcess` 将 `GameViewer`（UU）与 VMware 进程纳入同一处理；`PlaybackSession` 在远程按键松开后，交接焦点前保证至少 100ms 等待，原本的 300ms 延迟计入其中。方案“中”先在远程窗口发完 Alt，再切走；“上／右”先点击目标、等待，再发 Alt。这些顺序使 Alt Down/Up 常常处于同一前台应用，符合 AutoKey 的手势条件。
+
+TinyMouseMacro 自己的 `HotkeyService.KeyboardCallback` 和 Raw Input 处理会识别并跳过 `MacroInputTag`，防止回放反过来触发自己的宏；AutoKey 没有对应排除。根本冲突是两应用没有区分“用户控制启停的 Alt”与“切屏方案回放给业务窗口的 Alt”。
+
+若 AutoKey 运行在同一 Windows 宿主机，SendInput 与低级钩子的程序内链路已由配置、代码及隔离实验闭合。若 AutoKey 运行在 VMware 客户机或 UU 远程端，中间还存在 `SendInput → VMware/UU 捕获与转发 → 客户机输入 → AutoKey`；这部分属于第三方程序，两个项目没有它们的实现，无法单靠两项目证明是否保留 injected 位和来源标记。但 AutoKey 同时接受 injected 与非 injected 的成对单独左 Alt，因此转发后即使变成非 injected，也仍满足其控制条件。这解释了两个环境都可能出现，不能保证第三方每次都确实转发成功。
 
 该过程解释了“没有物理按 Alt 也停止”：切屏宏代为发送了 Alt。它也解释了条件性：其他输入打断、修饰键仍按着、Down/Up 前台所属进程改变、钩子未接收等情况会拒绝该手势。因此一次切屏不是无条件必停。
 
@@ -56,6 +67,7 @@ cargo test --locked tiny_mouse_macro_alt_stops_the_real_engine_without_sending_e
 ## ESC 的单独核查
 
 - AutoKey 的 `src/input.rs` 向经过身份核验的绑定 HWND 投递 `WM_KEYDOWN/WM_KEYUP`，没有停止时自动发送 ESC 的分支，没有全局 SendInput／keybd_event 输出。
+- TinyMouseMacro 的鼠标定位、焦点交接和解除 ClipCursor 路径不发送 ESC；`IsWindowSwitch` 对 Alt+Escape 的判断仅分类已有组合，不生成 Escape。`keybd_event` 只有声明，没有调用。AutoKey 的 lParam 随机化保留扫描码及键态，WM_KEY 消息的虚拟键仍来自配置，也不把 Alt 转成 ESC。
 - 当前 `%APPDATA%/AutoKey-Rust/configs/1.json`、`默认.json` 的主键和组合前缀均不含 27（ESC），循环次数均为 -1，当前选中“默认”。这些结论只覆盖当前机器当前配置。
 - TinyMouseMacro 的“上／右／中”没有 ESC；“5号快捷栏开永恒碎片”的第 37、133、180 步含 `KeyCode=27`。该方案有 349 步、重复 23 次、定时为 0、未绑定快捷键。现存活动日志没有证明异常时运行了它。
 - Window Weaver 的代码支持配置 Escape，但检查时未运行，未发现它参与本次切屏的证据；不能仅凭它具有按键发送能力归因。
