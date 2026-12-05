@@ -392,6 +392,27 @@ fn minimum_window_fits_at_typical_windows_dpi_scales() {
 }
 
 #[test]
+fn shared_chinese_font_keeps_glyphs_when_dpi_changes() {
+    if !CHINESE_FONT_CANDIDATES
+        .iter()
+        .any(|path| std::path::Path::new(path).is_file())
+    {
+        return;
+    }
+    let mut layout = Layout::new(vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), 1.0);
+    for scale in [1.0, 1.25, 1.5, 2.0, 1.0] {
+        layout.scale = scale;
+        layout.stable_frame();
+        layout.ctx.fonts(|fonts| {
+            assert!(fonts.has_glyphs(
+                &egui::FontId::proportional(14.0),
+                "调度器组合按键开始停止配置"
+            ));
+        });
+    }
+}
+
+#[test]
 fn header_has_one_button_with_the_current_run_action() {
     let defaults = AppPreferences::default();
     for size in [

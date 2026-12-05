@@ -264,8 +264,16 @@ impl ManualChord {
         // Never resume an old hold in a different control or window.
         if self.receiver.as_ref().is_some_and(|r| !r.current()) {
             self.finish();
+            self.watch.cancel_capture();
         }
-        while let Some(edge) = self.watch.pop() {
+        // Bound each pass so queued taps cannot starve other keys or shutdown.
+        for _ in 0..32 {
+            if !current() {
+                break;
+            }
+            let Some(edge) = self.watch.pop() else {
+                break;
+            };
             match edge {
                 rapid_fire::ComboEdge::Down => {
                     self.finish();
@@ -529,6 +537,7 @@ fn run(
                 binding,
             ) {
                 combo.finish();
+                combo.watch.cancel_capture();
                 *status.write() = format!("第 {} 行组合已停止：{error}", combo.rule.row + 1);
                 crate::logging::log_error("manual_combo", &error);
             }

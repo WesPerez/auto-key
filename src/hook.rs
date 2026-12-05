@@ -4,7 +4,7 @@ use crate::profiles::ProfileHandle;
 use crate::{window, AppCommand};
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -29,6 +29,23 @@ const VK_Z: u16 = 0x5A;
 
 static KEYBOARD_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static MOUSE_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static INPUT_THREAD: AtomicU32 = AtomicU32::new(0);
+const RECOVER_RAW_UP: u32 = WM_APP + 73;
+
+pub(crate) fn raw_release(vk: u16, time: u32) {
+    let thread = INPUT_THREAD.load(Ordering::Acquire);
+    if thread != 0 {
+        // Serialize timestamps with hook Down/Up events, not on the GUI thread.
+        let _ = unsafe {
+            PostThreadMessageW(
+                thread,
+                RECOVER_RAW_UP,
+                WPARAM(vk as usize),
+                LPARAM(time as isize),
+            )
+        };
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -356,6 +373,7 @@ impl GlobalHooks {
                 let thread_id = unsafe { GetCurrentThreadId() };
                 let mut message = MSG::default();
                 let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
+                INPUT_THREAD.store(thread_id, Ordering::Release);
                 let mut installed = install_hooks();
                 if installed.keyboard.is_none()
                     && installed.mouse.is_none()
@@ -384,7 +402,12 @@ impl GlobalHooks {
                             installed = install_hooks();
                             continue;
                         }
-                        if message.message == WM_HOTKEY {
+                        if message.message == RECOVER_RAW_UP {
+                            crate::rapid_fire::raw_combo_up(
+                                message.wParam.0 as u16,
+                                message.lParam.0 as u32,
+                            );
+                        } else if message.message == WM_HOTKEY {
                             with_hook_state(|state| state.handle_native_shortcut(&message));
                         } else {
                             unsafe {
@@ -394,6 +417,7 @@ impl GlobalHooks {
                         }
                     }
                 }
+                INPUT_THREAD.store(0, Ordering::Release);
                 HOOK_STATE.with(|state| *state.borrow_mut() = None);
                 crate::logging::log_event("global_hooks", "message loop stopped");
             });
@@ -560,10 +584,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPA
         if matches!(
             w_param.0 as u32,
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
-        ) && with_hook_state(|state| state.handle_keyboard(event, w_param.0 as u32))
-            .unwrap_or(false)
-        {
-            return LRESULT(1);
+        ) {
+            if with_hook_state(|state| state.handle_keyboard(event, w_param.0 as u32))
+                .unwrap_or(false)
+            {
+                return LRESULT(1);
+            }
+            crate::release_recovery::passed_input(
+                physical_vk(event),
+                matches!(w_param.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
+            );
         }
     }
     CallNextHookEx(None, code, w_param, l_param)
@@ -635,12 +665,17 @@ impl HookState {
                 let decision = self.input.alt_up(injected, Foreground::at(foreground));
                 self.finish_alt(decision, foreground);
             }
+            if let Some(capture) = self.input.combo_release(key) {
+                let active = crate::rapid_fire::combo_capture_current(key, capture);
+                crate::rapid_fire::capture_combo_up(key, capture);
+                crate::rapid_fire::observe_combo_release(key);
+                // An injected release may end an existing physical capture,
+                // but injected Down still cannot create one.
+                return (active && !injected) || swallowed;
+            }
+            crate::rapid_fire::observe_combo_release(key);
             if injected {
                 return swallowed;
-            }
-            if let Some(capture) = self.input.combo_release(key) {
-                crate::rapid_fire::capture_combo_up(key, capture);
-                return true;
             }
             crate::rapid_fire::observe(key, false);
             return swallowed;
@@ -655,8 +690,14 @@ impl HookState {
         if key != VK_LEFT_ALT {
             self.input.cancel_alt();
         }
-        if !injected && self.input.combo_held.iter().any(|(held, _)| *held == key) {
-            return true;
+        if !injected {
+            self.input
+                .combo_held
+                .retain(|&(vk, epoch)| crate::rapid_fire::combo_capture_current(vk, epoch));
+            if self.input.combo_held.iter().any(|(held, _)| *held == key) {
+                crate::rapid_fire::stamp_combo_down(key, event.time);
+                return true;
+            }
         }
 
         let needs_foreground = matches!(key, VK_LEFT_ALT | VK_Z | VK_SPACE);
@@ -726,6 +767,7 @@ impl HookState {
                 !key_is_down(key) && shortcut_modifiers(event).0 == 0
             });
             if let Some(capture) = capture {
+                crate::rapid_fire::stamp_combo_down(key, event.time);
                 self.input.combo_held.push((key, capture));
                 return true;
             }
@@ -863,6 +905,63 @@ fn is_binding_drag(start: POINT, end: POINT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn injected_up_and_independent_raw_up_retire_combo_capture() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                DIAGNOSTIC_INPUT.with(|i| *i.borrow_mut() = None);
+            }
+        }
+        let _restore = Restore;
+        let (window, mut hook, _) = isolated_hook();
+        let hwnd = window.0 .0 as isize;
+        DIAGNOSTIC_INPUT.with(|i| *i.borrow_mut() = Some((hwnd, None)));
+        let (_, master) = crate::resident::master_state();
+        let mut watch = crate::rapid_fire::ComboWatch::start(
+            83,
+            hwnd,
+            crate::resident::settings_revision(),
+            master,
+        );
+        let mut event = KBDLLHOOKSTRUCT {
+            vkCode: 83,
+            scanCode: 0x1f,
+            time: 100,
+            ..Default::default()
+        };
+        assert!(hook.handle_keyboard(&event, WM_KEYDOWN));
+        assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Down));
+        event.flags = LLKHF_INJECTED | LLKHF_UP;
+        hook.handle_keyboard(&event, WM_KEYUP);
+        assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Up));
+        assert!(hook.input.combo_held.is_empty());
+        event.flags = KBDLLHOOKSTRUCT_FLAGS(0);
+        event.time = 200;
+        assert!(hook.handle_keyboard(&event, WM_KEYDOWN));
+        assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Down));
+        crate::rapid_fire::raw_combo_up(83, 150); // stale release cannot end the new hold
+        assert!(watch.pop().is_none());
+        crate::rapid_fire::raw_combo_up(83, 210); // missing hook Up, independent release
+        assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Up));
+        event.time = 220;
+        assert!(hook.handle_keyboard(&event, WM_KEYDOWN));
+        assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Down));
+        watch.cancel_capture(); // focus/profile cancellation requires release before rearming
+        event.time = 230;
+        assert!(!hook.handle_keyboard(&event, WM_KEYDOWN));
+        assert_eq!(watch.pop(), None);
+        event.flags = LLKHF_UP;
+        hook.handle_keyboard(&event, WM_KEYUP);
+        event.flags = KBDLLHOOKSTRUCT_FLAGS(0);
+        event.time = 240;
+        assert!(hook.handle_keyboard(&event, WM_KEYDOWN));
+        assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Down));
+        event.flags = LLKHF_UP;
+        hook.handle_keyboard(&event, WM_KEYUP);
+        assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Up));
+    }
 
     fn isolated_hook() -> (
         crate::input::tests::HiddenWindow,

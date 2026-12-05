@@ -19,6 +19,7 @@ const COMBO_COUNT: u64 = 0xff;
 const COMBO_HEAD_DOWN: u64 = 1 << 8;
 const COMBO_HELD: u64 = 1 << 9;
 const COMBO_ARMED: u64 = 1 << 10;
+const COMBO_BLOCKED: u64 = 1 << 11;
 const COMBO_EPOCH: u64 = 1 << 32;
 const COMBO_EPOCH_MASK: u64 = !(COMBO_EPOCH - 1);
 
@@ -33,6 +34,7 @@ struct ComboMailbox {
     revision: AtomicU64,
     master_epoch: AtomicU64,
     state: AtomicU64,
+    last_down_time: AtomicU32,
 }
 
 impl ComboMailbox {
@@ -42,19 +44,27 @@ impl ComboMailbox {
             revision: AtomicU64::new(0),
             master_epoch: AtomicU64::new(0),
             state: AtomicU64::new(0),
+            last_down_time: AtomicU32::new(0),
         }
     }
 
     // The resident worker is the only publisher and consumer of a watch for
     // a particular key. An epoch distinguishes old releases from new ones.
     fn arm(&self, hwnd: isize, revision: u64, master_epoch: u64) -> u64 {
-        let epoch =
-            (self.state.load(Ordering::Acquire) & COMBO_EPOCH_MASK).wrapping_add(COMBO_EPOCH);
-        self.state.swap(epoch, Ordering::AcqRel);
+        let previous = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                let epoch = (state & COMBO_EPOCH_MASK).wrapping_add(COMBO_EPOCH);
+                let blocked = state & (COMBO_HELD | COMBO_BLOCKED) != 0;
+                Some(epoch | if blocked { COMBO_BLOCKED } else { 0 })
+            })
+            .unwrap();
+        let epoch = (previous & COMBO_EPOCH_MASK).wrapping_add(COMBO_EPOCH);
         self.hwnd.store(hwnd, Ordering::Relaxed);
         self.revision.store(revision, Ordering::Relaxed);
         self.master_epoch.store(master_epoch, Ordering::Relaxed);
-        self.state.store(epoch | COMBO_ARMED, Ordering::Release);
+        // Preserve a release observed while the new watch was being published.
+        self.state.fetch_or(COMBO_ARMED, Ordering::Release);
         epoch
     }
 
@@ -62,8 +72,19 @@ impl ComboMailbox {
         let _ = self
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & COMBO_EPOCH_MASK == epoch).then_some(epoch)
+                (state & COMBO_EPOCH_MASK == epoch).then_some(
+                    epoch
+                        | if state & (COMBO_HELD | COMBO_BLOCKED) != 0 {
+                            COMBO_BLOCKED
+                        } else {
+                            0
+                        },
+                )
             });
+    }
+
+    fn observe_release(&self) {
+        self.state.fetch_and(!COMBO_BLOCKED, Ordering::AcqRel);
     }
 
     fn capture_down(
@@ -79,7 +100,7 @@ impl ComboMailbox {
             })
         };
         let state = self.state.load(Ordering::Acquire);
-        if state & (COMBO_ARMED | COMBO_HELD) != COMBO_ARMED || !is_current() {
+        if state & (COMBO_ARMED | COMBO_HELD | COMBO_BLOCKED) != COMBO_ARMED || !is_current() {
             return None;
         }
         let epoch = state & COMBO_EPOCH_MASK;
@@ -90,7 +111,7 @@ impl ComboMailbox {
         self.state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 if state & COMBO_EPOCH_MASK != epoch
-                    || state & (COMBO_ARMED | COMBO_HELD) != COMBO_ARMED
+                    || state & (COMBO_ARMED | COMBO_HELD | COMBO_BLOCKED) != COMBO_ARMED
                     || state & COMBO_COUNT >= COMBO_COUNT - 1
                     || !is_current()
                 {
@@ -185,6 +206,14 @@ impl ComboWatch {
         let state = self.mailbox.state.load(Ordering::Acquire);
         state & COMBO_EPOCH_MASK == self.epoch && state & COMBO_COUNT != 0
     }
+
+    pub fn cancel_capture(&mut self) {
+        self.epoch = self.mailbox.arm(
+            self.mailbox.hwnd.load(Ordering::Acquire),
+            self.mailbox.revision.load(Ordering::Acquire),
+            self.mailbox.master_epoch.load(Ordering::Acquire),
+        );
+    }
 }
 
 impl Drop for ComboWatch {
@@ -211,6 +240,45 @@ pub fn capture_combo_down(
 pub fn capture_combo_up(vk: u16, epoch: u64) {
     if COMBOS[usize::from(vk)].capture_up(epoch) {
         crate::resident::wake();
+    }
+}
+
+pub fn observe_combo_release(vk: u16) {
+    if let Some(mailbox) = COMBOS.get(usize::from(vk)) {
+        mailbox.observe_release();
+    }
+}
+
+pub fn combo_capture_current(vk: u16, epoch: u64) -> bool {
+    let mailbox = &COMBOS[usize::from(vk)];
+    let (enabled, master) = crate::resident::master_state();
+    enabled
+        && mailbox.state.load(Ordering::Acquire) & (COMBO_EPOCH_MASK | COMBO_ARMED | COMBO_HELD)
+            == epoch | COMBO_ARMED | COMBO_HELD
+        && mailbox.revision.load(Ordering::Acquire) == crate::resident::settings_revision()
+        && mailbox.master_epoch.load(Ordering::Acquire) == master
+}
+
+pub fn stamp_combo_down(vk: u16, time: u32) {
+    COMBOS[usize::from(vk)]
+        .last_down_time
+        .store(time, Ordering::Release);
+}
+
+// Raw Input is an independent release observation. It never starts a combo.
+// Ignore an old queued release from before a later hook Down/repeat.
+pub fn raw_combo_up(vk: u16, time: u32) {
+    let Some(mailbox) = COMBOS.get(usize::from(vk)) else {
+        return;
+    };
+    let state = mailbox.state.load(Ordering::Acquire);
+    let epoch = state & COMBO_EPOCH_MASK;
+    let elapsed = time.wrapping_sub(mailbox.last_down_time.load(Ordering::Acquire)) as i32;
+    if elapsed > 0 {
+        if combo_capture_current(vk, epoch) {
+            capture_combo_up(vk, epoch);
+        }
+        observe_combo_release(vk);
     }
 }
 
@@ -474,6 +542,10 @@ mod tests {
         assert_ne!(original, rebound);
         assert_eq!(mailbox.pop(original), None);
         assert_eq!(mailbox.capture_down(|| 42, || true, authority), None);
+        // Rebinding a still-held key must not capture an OS repeat.
+        assert_eq!(mailbox.capture_down(|| 43, || true, authority), None);
+        assert!(!mailbox.capture_up(original));
+        mailbox.observe_release();
         assert_eq!(
             mailbox.capture_down(|| 43, || true, authority),
             Some(rebound)

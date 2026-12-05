@@ -220,14 +220,14 @@ try {
     $firstSwitchMs = $null
     if (-not $LifecycleOnly) {
         [AutoKeyWindowProbe]::BeginKeyboardProbe()
-        [AutoKeyWindowProbe]::Shortcut([ushort[]]@(0xA2, 0xA0), 0x5A, 1, 8)
-        [AutoKeyWindowProbe]::Shortcut([ushort[]]@(0xA2, 0xA4), 0x20, 1, 8)
+        [AutoKeyWindowProbe]::Shortcut([uint16[]]@(0xA2, 0xA0), 0x5A, 1, 8)
+        [AutoKeyWindowProbe]::Shortcut([uint16[]]@(0xA2, 0xA4), 0x20, 1, 8)
         Wait-Until 'global Ctrl+Shift+Z and Ctrl+Alt+Space' {
             (Get-ShortcutLogCount 'Ctrl+Shift+Z toggled repeat') -eq 1 -and
             (Get-ShortcutLogCount 'window_binding: gesture=accepted') -eq 1
         } 4
-        [AutoKeyWindowProbe]::Shortcut([ushort[]]@(0xA4), 0x46, 1, 0)
-        [AutoKeyWindowProbe]::Shortcut([ushort[]]@(), 0xA4, 1, 4)
+        [AutoKeyWindowProbe]::Shortcut([uint16[]]@(0xA4), 0x46, 1, 0)
+        [AutoKeyWindowProbe]::Shortcut([uint16[]]@(), 0xA4, 1, 4)
         Wait-Until 'injected solo Alt and cancelled Alt chord' {
             (Get-ShortcutLogCount 'left_alt: release=accepted') -eq 1 -and
             (Get-ShortcutLogCount 'left_alt: release=other_input') -ge 1 -and

@@ -20,7 +20,6 @@ pub const STARTUP_ARGUMENT: &str = "--autostart";
 const TASK_PATH: &str = r"\";
 
 const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(30);
-const STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_APPROVED_RUN: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
@@ -305,15 +304,17 @@ impl StartupManager {
 }
 
 pub fn is_enabled() -> bool {
-    let mut enabled = false;
     if let Ok(cache) = STATUS_CACHE.lock() {
-        if let Some((checked_at, status)) = cache.as_ref() {
-            enabled = status.enabled;
-            if checked_at.elapsed() < STATUS_CACHE_TTL {
-                return enabled;
-            }
+        if let Some((_, status)) = cache.as_ref() {
+            return status.enabled;
         }
     }
+    refresh_status();
+    false
+}
+
+// Refresh on startup or explicit user interaction, never on a hidden idle timer.
+pub fn refresh_status() {
     // Startup-folder COM and Task Scheduler PowerShell queries can take seconds.
     // Keep them off the GUI thread, returning the last known value meanwhile.
     if !STATUS_REFRESHING.swap(true, Ordering::AcqRel) {
@@ -344,7 +345,6 @@ pub fn is_enabled() -> bool {
             crate::logging::log_error("autostart_status_worker", &error);
         }
     }
-    enabled
 }
 
 pub fn toggle_enabled() -> Result<AutostartStatus> {

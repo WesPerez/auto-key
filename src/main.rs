@@ -16,6 +16,8 @@ mod logging;
 mod output_gate;
 mod profiles;
 mod rapid_fire;
+mod raw_release;
+mod release_recovery;
 mod resident;
 mod single_instance;
 mod stealth;
@@ -119,6 +121,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
 
     let state = Arc::new(AppState::new(initial_config, preferences, initial_status));
+    let release_recovery = release_recovery::Session::start()?;
     let (command_tx, command_rx) = std::sync::mpsc::channel::<AppCommand>();
     let profile_switcher = profiles::ProfileSwitcher::spawn(
         state.config.clone(),
@@ -188,6 +191,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(hooks);
     drop(profile_switcher);
     engine.join();
+    drop(release_recovery);
     drop(alt_diagnostics);
 
     gui_result?;

@@ -222,9 +222,17 @@ fn create_window_icon(status: IconStatus) -> egui::IconData {
 }
 
 fn install_chinese_font_fallback(ctx: &egui::Context) {
-    let Some(bytes) = CHINESE_FONT_CANDIDATES
-        .iter()
-        .find_map(|path| fs::read(path).ok())
+    // egui 0.29 clones owned font bytes for each DPI and again for the parser.
+    // One process-lifetime allocation lets all contexts/parsers borrow the same font.
+    static FONT: std::sync::OnceLock<Option<Box<[u8]>>> = std::sync::OnceLock::new();
+    let Some(bytes) = FONT
+        .get_or_init(|| {
+            CHINESE_FONT_CANDIDATES
+                .iter()
+                .find_map(|path| fs::read(path).ok())
+                .map(Vec::into_boxed_slice)
+        })
+        .as_deref()
     else {
         crate::logging::log_error(
             "font",
@@ -236,7 +244,7 @@ fn install_chinese_font_fallback(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "chinese_fallback".to_owned(),
-        egui::FontData::from_owned(bytes),
+        egui::FontData::from_static(bytes),
     );
 
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
@@ -736,6 +744,12 @@ impl TrayExitWatcher {
 
                     // Poll tray icon events (double-click to show)
                     while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                        if matches!(
+                            event,
+                            TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }
+                        ) {
+                            crate::autostart::refresh_status();
+                        }
                         if matches!(event, TrayIconEvent::DoubleClick { .. }) {
                             show_main_window(&egui_ctx);
                         }
@@ -2051,9 +2065,11 @@ pub fn run_gui(
         viewport,
         renderer: eframe::Renderer::Glow,
         event_loop_builder: Some(Box::new(move |builder| {
+            let mut releases = crate::raw_release::RawReleases::default();
             builder.with_msg_hook(move |message| {
                 // Winit supplies a live Win32 MSG before translating or dispatching it.
                 let message = unsafe { &*message.cast::<MSG>() };
+                releases.message(message);
                 window_messages.handle_message(message)
             });
         })),
@@ -2069,6 +2085,9 @@ pub fn run_gui(
                 return Err(std::io::Error::other("未获得调度器的 Windows 窗口句柄").into());
             };
             key_capture.attach(native.hwnd.get(), cc.egui_ctx.clone());
+            if let Err(error) = crate::raw_release::enable_background_keyboard() {
+                crate::logging::log_error("raw_release", &error);
+            }
             crate::logging::log_event("renderer", "active=glow");
             setup_visuals(&cc.egui_ctx);
             install_chinese_font_fallback(&cc.egui_ctx);

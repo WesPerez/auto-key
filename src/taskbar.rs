@@ -19,6 +19,7 @@ pub struct TaskbarDecoration {
     base_hicon: Option<isize>,
     base_state: Option<(isize, IconStatus)>,
     overlay_hicon: Option<isize>,
+    relaunch_file: Option<(std::path::PathBuf, IconStatus)>,
 }
 
 impl TaskbarDecoration {
@@ -28,6 +29,7 @@ impl TaskbarDecoration {
             base_hicon: None,
             base_state: None,
             overlay_hicon: None,
+            relaunch_file: None,
         }
     }
 
@@ -50,7 +52,8 @@ impl TaskbarDecoration {
         }
         let overlay_ok =
             update_overlay_icon(hwnd, status.running, config_name, &mut self.overlay_hicon);
-        let relaunch_ok = update_relaunch_icon_resource(hwnd, status, config_name);
+        let relaunch_ok =
+            update_relaunch_icon_resource(hwnd, status, config_name, &mut self.relaunch_file);
         overlay_ok && relaunch_ok
     }
 }
@@ -204,7 +207,28 @@ fn update_overlay_icon(
     }
 }
 
-fn update_relaunch_icon_resource(hwnd: isize, icon_status: IconStatus, config_name: &str) -> bool {
+fn update_relaunch_icon_resource(
+    hwnd: isize,
+    icon_status: IconStatus,
+    config_name: &str,
+    cached: &mut Option<(std::path::PathBuf, IconStatus)>,
+) -> bool {
+    update_relaunch_icon_resource_at(
+        hwnd,
+        icon_status,
+        config_name,
+        &crate::config::app_directory(),
+        cached,
+    )
+}
+
+fn update_relaunch_icon_resource_at(
+    hwnd: isize,
+    icon_status: IconStatus,
+    config_name: &str,
+    directory: &std::path::Path,
+    cached: &mut Option<(std::path::PathBuf, IconStatus)>,
+) -> bool {
     let badge = crate::icon::config_badge_text(config_name);
     let status = if icon_status.running {
         "running"
@@ -216,15 +240,18 @@ fn update_relaunch_icon_resource(hwnd: isize, icon_status: IconStatus, config_na
     } else {
         "-repeat-off"
     };
-    let path =
-        crate::config::app_directory().join(format!("taskbar-{status}-{badge}{palette}.ico"));
+    let path = directory.join(format!("taskbar-{status}-{badge}{palette}.ico"));
     let Some(parent) = path.parent() else {
         return false;
     };
-    if fs::create_dir_all(parent).is_err()
-        || fs::write(&path, crate::icon::render_icon_ico_unbadged(icon_status)).is_err()
-    {
-        return false;
+    if cached.as_ref() != Some(&(path.clone(), icon_status)) {
+        if fs::create_dir_all(parent).is_err()
+            || fs::write(&path, crate::icon::render_icon_ico_unbadged(icon_status)).is_err()
+        {
+            return false;
+        }
+        // A later Explorer/COM error must not regenerate and rewrite this file.
+        *cached = Some((path.clone(), icon_status));
     }
     let resource = format!("{},0", path.display());
     unsafe {
@@ -253,12 +280,51 @@ fn replace_icon(slot: &mut Option<isize>, icon: isize) {
 
 #[cfg(test)]
 #[test]
+fn failed_explorer_property_update_does_not_rewrite_the_icon() {
+    let directory = std::env::temp_dir().join(format!(
+        "autokey-icon-test-{}-{}",
+        std::process::id(),
+        fastrand::u64(..)
+    ));
+    let mut cached = None;
+    let status = IconStatus {
+        running: false,
+        repeat_enabled: true,
+    };
+    // Invalid HWND deterministically rejects the COM property update, after
+    // the file is prepared. Never write into the user's application directory.
+    assert!(!update_relaunch_icon_resource_at(
+        0,
+        status,
+        "cache-test",
+        &directory,
+        &mut cached
+    ));
+    let path = cached.as_ref().unwrap().0.clone();
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    for _ in 0..3 {
+        assert!(!update_relaunch_icon_resource_at(
+            0,
+            status,
+            "cache-test",
+            &directory,
+            &mut cached
+        ));
+    }
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(directory).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn changing_repeat_palette_updates_both_native_window_icons() {
     let mut taskbar = TaskbarDecoration {
         overlay_enabled: false,
         base_hicon: None,
         base_state: None,
         overlay_hicon: None,
+        relaunch_file: None,
     };
     let window = crate::input::tests::HiddenWindow::create(HWND::default());
     let update = |icons: &mut TaskbarDecoration, repeat_enabled| {

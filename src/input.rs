@@ -77,14 +77,13 @@ impl ChordReceiver {
         validate_vk(vk)?;
         let flags = keyboard_flags(self.recipient.thread_id, vk)
             | if up { (1 << 30) | (1 << 31) } else { 0 };
-        unsafe {
-            PostMessageW(
-                self.recipient.hwnd,
-                if up { WM_KEYUP } else { WM_KEYDOWN },
-                WPARAM(usize::from(vk)),
-                LPARAM(flags as isize),
-            )
-        }
+        crate::release_recovery::post(
+            &self.bound,
+            self.recipient,
+            vk,
+            if up { WM_KEYUP } else { WM_KEYDOWN },
+            flags as isize,
+        )
         .context("投递组合按键失败")
     }
 }
@@ -134,14 +133,13 @@ impl ManualReceiver<'_> {
             return Ok(false);
         }
         self.bound.send_repeat(vk_code, || {
-            unsafe {
-                PostMessageW(
-                    self.recipient.hwnd,
-                    WM_KEYDOWN,
-                    WPARAM(usize::from(vk_code)),
-                    LPARAM(flags as isize),
-                )
-            }
+            crate::release_recovery::post(
+                self.bound,
+                self.recipient,
+                vk_code,
+                WM_KEYDOWN,
+                flags as isize,
+            )
             .context("投递连发 KeyDown 失败")
         })
     }
@@ -199,15 +197,8 @@ impl AutomaticReceiver {
             bound.owns_keyboard_target(recipient),
             "本次调度的接收窗口已失效，请重新启动调度"
         );
-        unsafe {
-            PostMessageW(
-                recipient.hwnd,
-                message,
-                WPARAM(usize::from(vk)),
-                LPARAM(lparam),
-            )
-        }
-        .context("投递自动按键失败")
+        crate::release_recovery::post(bound, recipient, vk, message, lparam)
+            .context("投递自动按键失败")
     }
 }
 
