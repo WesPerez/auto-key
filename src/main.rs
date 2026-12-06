@@ -25,6 +25,7 @@ mod taskbar;
 mod timer;
 mod tray;
 mod window;
+mod workflow;
 
 use parking_lot::RwLock;
 use std::sync::atomic::AtomicBool;
@@ -35,13 +36,27 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 pub const APP_USER_MODEL_ID: &str = "WesPerez.AutoKeyRust";
 
+fn background_smoke() -> bool {
+    std::env::var_os("AUTOKEY_BACKGROUND_SMOKE").is_some()
+        && std::env::var_os("AUTOKEY_INSTANCE_ID").is_some()
+        && std::env::var_os("AUTOKEY_APPDATA_ROOT").is_some()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppCommand {
     Start,
+    StartWorkflow,
+    StartTask(u64),
+    StopTask(u64),
+    RunTaskOnce(u64),
+    RunWorkflowStep(u64, usize),
     Stop,
+    StopAutomatic,
+    StopWorkflow,
     BindingChanged,
     Exit,
     ToggleRunning,
+    ToggleWorkflow,
 }
 
 struct AppState {
@@ -144,17 +159,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         output.clone(),
     )?;
 
-    let hooks = match hook::GlobalHooks::install(
-        command_tx.clone(),
-        profile_switcher.handle(),
-        state.bound_window.clone(),
-        state.status.clone(),
-    ) {
-        Ok(hooks) => Some(hooks),
-        Err(error) => {
-            logging::log_error("global_hooks", &error);
-            *state.status.write() = format!("全局快捷键不可用: {error}");
-            None
+    let hooks = if background_smoke() {
+        None
+    } else {
+        match hook::GlobalHooks::install(
+            command_tx.clone(),
+            profile_switcher.handle(),
+            state.bound_window.clone(),
+            state.status.clone(),
+        ) {
+            Ok(hooks) => Some(hooks),
+            Err(error) => {
+                logging::log_error("global_hooks", &error);
+                *state.status.write() = format!("全局快捷键不可用: {error}");
+                None
+            }
         }
     };
 
@@ -171,6 +190,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         state.is_running.clone(),
         state.key_running.clone(),
         engine.active_profile(),
+        engine.workflow_running(),
+        engine.workflow_status(),
+        engine.workflow_profile(),
         state.bound_window.clone(),
         state.status.clone(),
         instance.activation_handle(),

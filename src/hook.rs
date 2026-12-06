@@ -26,6 +26,7 @@ const VK_LEFT_CTRL: u16 = 0xA2;
 const VK_RIGHT_CTRL: u16 = 0xA3;
 const VK_SPACE: u16 = 0x20;
 const VK_Z: u16 = 0x5A;
+const VK_X: u16 = 0x58;
 
 static KEYBOARD_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static MOUSE_AVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -53,6 +54,7 @@ enum ChordAction {
     NextProfile = 1,
     ToggleRepeat,
     BindWindow,
+    ToggleWorkflow,
 }
 
 struct Chord {
@@ -62,7 +64,7 @@ struct Chord {
     name: &'static str,
 }
 
-const CHORDS: [Chord; 3] = [
+const CHORDS: [Chord; 4] = [
     Chord {
         action: ChordAction::NextProfile,
         key: VK_Z,
@@ -80,6 +82,12 @@ const CHORDS: [Chord; 3] = [
         key: VK_SPACE,
         modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
         name: "Ctrl+Alt+Space",
+    },
+    Chord {
+        action: ChordAction::ToggleWorkflow,
+        key: VK_X,
+        modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
+        name: "Ctrl+Shift+X",
     },
 ];
 
@@ -114,6 +122,7 @@ enum HookAction {
     NextProfile,
     Toggle,
     ToggleRepeat,
+    ToggleWorkflow,
 }
 
 impl HookAction {
@@ -134,6 +143,7 @@ impl HookAction {
                 crate::alt_diagnostics::record("release=accepted");
                 AppCommand::ToggleRunning
             }
+            Self::ToggleWorkflow => AppCommand::ToggleWorkflow,
             Self::Bind(candidate) if bind(candidate) => AppCommand::BindingChanged,
             Self::Bind(_) => return,
             Self::ToggleRepeat => {
@@ -143,7 +153,12 @@ impl HookAction {
                 return;
             }
         };
-        if commands.send(command).is_err() && command == AppCommand::ToggleRunning {
+        if commands.send(command).is_err()
+            && matches!(
+                command,
+                AppCommand::ToggleRunning | AppCommand::ToggleWorkflow
+            )
+        {
             crate::alt_diagnostics::record("engine=unavailable");
         }
     }
@@ -635,6 +650,7 @@ impl HookState {
             ChordAction::NextProfile => HookAction::NextProfile,
             ChordAction::ToggleRepeat => HookAction::ToggleRepeat,
             ChordAction::BindWindow => HookAction::Bind(point.map(window_at_point)),
+            ChordAction::ToggleWorkflow => HookAction::ToggleWorkflow,
         };
         self.actions.send(action).is_ok()
     }
@@ -700,7 +716,7 @@ impl HookState {
             }
         }
 
-        let needs_foreground = matches!(key, VK_LEFT_ALT | VK_Z | VK_SPACE);
+        let needs_foreground = matches!(key, VK_LEFT_ALT | VK_Z | VK_X | VK_SPACE);
         let foreground = if needs_foreground {
             foreground_window()
         } else {
@@ -762,7 +778,7 @@ impl HookState {
         if injected {
             return false;
         }
-        if crate::resident::master_enabled() {
+        if crate::resident::master_enabled() && !crate::output_gate::workflow_active() {
             let capture = crate::rapid_fire::capture_combo_down(key, foreground_window, || {
                 !key_is_down(key) && shortcut_modifiers(event).0 == 0
             });
@@ -1333,6 +1349,19 @@ mod tests {
         assert_eq!(
             received.into_iter().collect::<Vec<_>>(),
             [AppCommand::BindingChanged, AppCommand::ToggleRunning]
+        );
+    }
+
+    #[test]
+    fn fixed_shortcuts_dispatch_to_independent_engines() {
+        let (tx, rx) = mpsc::channel();
+        HookAction::Toggle.dispatch(&tx, || unreachable!(), |_| unreachable!());
+        HookAction::ToggleWorkflow.dispatch(&tx, || unreachable!(), |_| unreachable!());
+        assert_eq!(rx.try_recv().unwrap(), AppCommand::ToggleRunning);
+        assert_eq!(rx.try_recv().unwrap(), AppCommand::ToggleWorkflow);
+        assert_eq!(
+            matching_chord(VK_X, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0)),
+            Some(ChordAction::ToggleWorkflow)
         );
     }
 

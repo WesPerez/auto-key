@@ -15,6 +15,11 @@ mod runtime_icon {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/icon.rs");
+    println!("cargo:rerun-if-changed=src");
+    let build_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    println!("cargo:rustc-env=AUTOKEY_BUILD_EPOCH={build_epoch}");
     emit_git_rerun_paths();
 
     let out_dir = std::env::var("OUT_DIR")?;

@@ -3,10 +3,12 @@ param(
     [int]$StartupWaitSeconds = 18,
     [int]$HiddenSoakSeconds = 35,
     [switch]$LifecycleOnly,
+    [switch]$BackgroundOnly,
     [switch]$SkipProfileHotkey
 )
 
 $ErrorActionPreference = "Stop"
+if ($BackgroundOnly) { $LifecycleOnly = $true }
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $ExePath) {
     $ExePath = Join-Path $projectRoot "target\release\AutoKeyRust.exe"
@@ -141,6 +143,7 @@ $firstPid = $null
 $secondPid = $null
 $originalAppDataRoot = $env:AUTOKEY_APPDATA_ROOT
 $originalInstanceId = $env:AUTOKEY_INSTANCE_ID
+$originalBackgroundSmoke = $env:AUTOKEY_BACKGROUND_SMOKE
 
 New-Item -ItemType Directory -Path $appRoot,$startupDir | Out-Null
 Copy-Item -LiteralPath $ExePath -Destination $stagedExe
@@ -160,6 +163,7 @@ try {
 
     $env:AUTOKEY_APPDATA_ROOT = $appData
     $env:AUTOKEY_INSTANCE_ID = $smokeId
+    if ($BackgroundOnly) { $env:AUTOKEY_BACKGROUND_SMOKE = '1' }
     $launchStarted = [DateTime]::Now.AddSeconds(-1)
     Start-Process -FilePath $linkPath -WindowStyle Hidden | Out-Null
 
@@ -173,16 +177,16 @@ try {
         throw "shortcut-launched process is missing --autostart: $($firstProcess.CommandLine)"
     }
 
-    $appLog = Join-Path $appData "AutoKey-Rust\logs\app.log"
+    $appLog = Join-Path $appData "AutoKey-Rust\logs\diagnostic.log"
     Wait-Until "startup and renderer log" {
         if (-not (Test-Path -LiteralPath $appLog)) { return $false }
         $content = Get-Content -LiteralPath $appLog -Raw
         $content.Contains("autostart=true") -and $content.Contains("active=glow")
     } $StartupWaitSeconds
-    Wait-Until "autostart viewport hiding" {
+    if (-not $BackgroundOnly) { Wait-Until "autostart viewport hiding" {
         $content = Get-Content -LiteralPath $appLog -Raw
         $content.Contains("main viewport hidden after first render")
-    } $StartupWaitSeconds
+    } $StartupWaitSeconds }
 
     Wait-Until "autostart main window hidden" {
         @([AutoKeyWindowProbe]::VisibleWindowsForProcess($firstPid) | Where-Object {
@@ -275,13 +279,18 @@ try {
         throw "hidden idle event loop is busy: $idleCpuOneCorePercent percent of one CPU core"
     }
 
-    $second = Start-Process -FilePath $stagedExe -PassThru -WindowStyle Hidden
+    if ($BackgroundOnly) {
+        $second = Start-Process -FilePath $stagedExe -ArgumentList '--autostart' -PassThru -WindowStyle Hidden
+    } else {
+        $second = Start-Process -FilePath $stagedExe -PassThru -WindowStyle Hidden
+    }
     $secondPid = $second.Id
     if (-not $second.WaitForExit($StartupWaitSeconds * 1000)) {
         throw "second instance did not exit"
     }
     if ($second.ExitCode -ne 0) { throw "second instance exit code was $($second.ExitCode)" }
 
+    if (-not $BackgroundOnly) {
     Wait-Until "first instance wake" {
         @([AutoKeyWindowProbe]::VisibleWindowsForProcess($firstPid) | Where-Object {
             ($_.Split('|', 2)[1]).Length -gt 0
@@ -299,6 +308,7 @@ try {
         (Get-Process -Id $firstPid -ErrorAction SilentlyContinue) -and
         @([AutoKeyWindowProbe]::VisibleWindowsForProcess($firstPid) | Where-Object { ($_.Split('|',2)[1]).Length -gt 0 }).Count -eq 0
     } $StartupWaitSeconds
+    }
     if (-not $LifecycleOnly -and -not $SkipProfileHotkey) {
         [AutoKeyWindowProbe]::BeginKeyboardProbe()
         [AutoKeyWindowProbe]::CtrlZ(1, 0)
@@ -311,6 +321,12 @@ try {
     Wait-Until "clean tray exit while hidden" { -not (Get-Process -Id $firstPid -ErrorAction SilentlyContinue) } $StartupWaitSeconds
     if (-not (Get-Content -LiteralPath $appLog -Raw).Contains('clean shutdown complete')) { throw "normal shutdown log missing" }
     if (Test-Path -LiteralPath (Join-Path $appData 'AutoKey-Rust\logs\active-session.txt')) { throw "session marker not cleared on normal exit" }
+    $diagnosticContent = Get-Content -LiteralPath $appLog -Raw
+    if ($diagnosticContent -notmatch '\[\d{4}-\d{2}-\d{2}T[^\]]+Z\] unix_ms=\d+ pid=\d+ level=INFO' -or
+        -not $diagnosticContent.Contains('schema=1') -or
+        -not $diagnosticContent.Contains('per_press_logging=false')) { throw 'diagnostic format or policy missing' }
+    if ((Get-Item -LiteralPath $appLog).Length -gt 4MB) { throw 'diagnostic file exceeded its limit' }
+    if ($BackgroundOnly) { Copy-Item -LiteralPath $appLog -Destination (Join-Path $projectRoot 'target\diagnostic-smoke.log') -Force }
 
     [pscustomobject]@{
         PackagedStartupSmoke = $true
@@ -322,7 +338,7 @@ try {
         FirstCommandLine = $firstProcess.CommandLine
         AutostartMainWindowHidden = $true
         SecondInstanceExitCode = $second.ExitCode
-        FirstInstanceWakeVisible = $true
+        FirstInstanceWakeVisible = if ($BackgroundOnly) { 'Skipped: background only' } else { $true }
         HiddenCtrlZSwitches = if ($LifecycleOnly -or $SkipProfileHotkey) { 'Not tested' } else { 23 }
         HiddenInjectedShortcuts = if ($LifecycleOnly) { 'Not tested' } else { $true }
         HeldKeyRepeatSuppressed = if ($LifecycleOnly) { 'Not tested' } else { $true }
@@ -340,6 +356,7 @@ finally {
     [AutoKeyWindowProbe]::EndKeyboardProbe()
     $env:AUTOKEY_APPDATA_ROOT = $originalAppDataRoot
     $env:AUTOKEY_INSTANCE_ID = $originalInstanceId
+    $env:AUTOKEY_BACKGROUND_SMOKE = $originalBackgroundSmoke
     foreach ($pidToStop in @($secondPid, $firstPid)) {
         if ($pidToStop) {
             $process = Get-CimInstance Win32_Process -Filter "ProcessId=$pidToStop" -ErrorAction SilentlyContinue

@@ -1,7 +1,15 @@
 use anyhow::Result;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static WORKFLOW_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) fn workflow_active() -> bool {
+    WORKFLOW_ACTIVE.load(Ordering::Acquire)
+}
 
 struct State {
+    workflow: bool,
+    workflow_waiters: u32,
     automatic_holds: [u16; 256],
     sustained: [bool; 256],
     manual_hold: [bool; 256],
@@ -14,6 +22,8 @@ pub struct OutputGate(Mutex<State>);
 impl Default for OutputGate {
     fn default() -> Self {
         Self(Mutex::new(State {
+            workflow: false,
+            workflow_waiters: 0,
             automatic_holds: [0; 256],
             sustained: [false; 256],
             manual_hold: [false; 256],
@@ -24,8 +34,40 @@ impl Default for OutputGate {
 }
 
 impl OutputGate {
+    pub(crate) fn request_workflow(self: &std::sync::Arc<Self>) -> WorkflowRequest {
+        self.0.lock().workflow_waiters += 1;
+        WorkflowRequest {
+            gate: self.clone(),
+            waiting: true,
+        }
+    }
+
+    pub(crate) fn automatic_paused(&self) -> bool {
+        let state = self.0.lock();
+        state.workflow || state.workflow_waiters != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_workflow(self: &std::sync::Arc<Self>) -> Result<WorkflowLease> {
+        let mut state = self.0.lock();
+        anyhow::ensure!(
+            !state.workflow
+                && !state.automatic_holds.iter().any(|v| *v != 0)
+                && !state.manual_hold.iter().any(|v| *v)
+                && !state.manual_combo_intent.iter().any(|v| *v != 0)
+                && !state.chord_reserved.iter().any(|v| *v),
+            "请先松开连发/组合按键，再运行任务"
+        );
+        state.workflow = true;
+        WORKFLOW_ACTIVE.store(true, Ordering::Release);
+        Ok(WorkflowLease(self.clone()))
+    }
+
     pub(crate) fn reserve_chord(&self, members: &[u16], manual: bool) -> bool {
         let mut state = self.0.lock();
+        if state.workflow || (!manual && state.workflow_waiters != 0) {
+            return false;
+        }
         if members.iter().copied().any(|vk| {
             let i = usize::from(vk);
             state.automatic_holds[i] != 0
@@ -50,6 +92,9 @@ impl OutputGate {
         main: Option<u16>,
     ) -> Option<Vec<u16>> {
         let mut state = self.0.lock();
+        if state.workflow || state.workflow_waiters != 0 {
+            return None;
+        }
         if required.iter().any(|&vk| {
             let i = usize::from(vk);
             state.manual_hold[i]
@@ -142,7 +187,9 @@ impl OutputGate {
     ) -> Result<bool> {
         let mut state = self.0.lock();
         let i = usize::from(vk);
-        if state.manual_hold[i]
+        if state.workflow
+            || state.workflow_waiters != 0
+            || state.manual_hold[i]
             || state.manual_combo_intent[i] != 0
             || state.chord_reserved[i]
             || (state.automatic_holds[i] != 0 && !state.sustained[i] && !sustained)
@@ -191,16 +238,95 @@ impl OutputGate {
     pub fn repeat(&self, vk: u16, send: impl FnOnce() -> Result<bool>) -> Result<bool> {
         let state = self.0.lock();
         let i = usize::from(vk);
-        if !state.manual_hold[i] || state.automatic_holds[i] != 0 || state.chord_reserved[i] {
+        if state.workflow
+            || !state.manual_hold[i]
+            || state.automatic_holds[i] != 0
+            || state.chord_reserved[i]
+        {
             return Ok(false);
         }
         send()
     }
 }
 
+pub(crate) struct WorkflowRequest {
+    gate: std::sync::Arc<OutputGate>,
+    waiting: bool,
+}
+impl WorkflowRequest {
+    pub(crate) fn try_begin(&mut self) -> Option<WorkflowLease> {
+        let mut state = self.gate.0.lock();
+        if !self.waiting
+            || state.workflow
+            || state.automatic_holds.iter().any(|v| *v != 0)
+            || state.manual_hold.iter().any(|v| *v)
+            || state.manual_combo_intent.iter().any(|v| *v != 0)
+            || state.chord_reserved.iter().any(|v| *v)
+        {
+            return None;
+        }
+        state.workflow_waiters -= 1;
+        self.waiting = false;
+        state.workflow = true;
+        WORKFLOW_ACTIVE.store(true, Ordering::Release);
+        Some(WorkflowLease(self.gate.clone()))
+    }
+}
+impl Drop for WorkflowRequest {
+    fn drop(&mut self) {
+        if self.waiting {
+            self.gate.0.lock().workflow_waiters -= 1;
+        }
+    }
+}
+
+pub(crate) struct WorkflowLease(std::sync::Arc<OutputGate>);
+impl Drop for WorkflowLease {
+    fn drop(&mut self) {
+        self.0 .0.lock().workflow = false;
+        WORKFLOW_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_request_drains_automatic_holds_and_restores_output_on_cancel() {
+        let gate = std::sync::Arc::new(OutputGate::default());
+        assert!(gate.auto_down(65, || Ok(())).unwrap());
+        let mut request = gate.request_workflow();
+        assert!(gate.automatic_paused());
+        assert!(request.try_begin().is_none());
+        assert!(!gate
+            .auto_down(66, || panic!("a new auto hold starves the workflow"))
+            .unwrap());
+        assert!(gate.reserve_automatic_chord(&[67], None).is_none());
+        gate.auto_up(65, || Ok(())).unwrap();
+        let lease = request.try_begin().expect("existing down has drained");
+        drop(request);
+        assert!(gate.automatic_paused());
+        drop(lease);
+        assert!(!gate.automatic_paused());
+        let request = gate.request_workflow();
+        drop(request);
+        assert!(gate.auto_down(66, || Ok(())).unwrap());
+        gate.auto_up(66, || Ok(())).unwrap();
+    }
+
+    #[test]
+    fn waiting_workflow_preserves_manual_output_until_physical_release() {
+        let gate = std::sync::Arc::new(OutputGate::default());
+        gate.manual(65, true);
+        let mut request = gate.request_workflow();
+        assert!(request.try_begin().is_none());
+        assert!(gate.repeat(65, || Ok(true)).unwrap());
+        assert!(gate.reserve_chord(&[66], true));
+        gate.free_chord(&[66]);
+        gate.manual(65, false);
+        assert!(request.try_begin().is_some());
+    }
 
     #[test]
     fn a_shared_sustained_hold_releases_only_after_the_last_auto_user() {

@@ -3,7 +3,7 @@
 Source: crates.io `eframe` 0.29.1, with its original source metadata in
 `.cargo_vcs_info.json`. Licenses are copied from the upstream 0.29.1 tag.
 
-Only `src/native/run.rs::check_redraw_requests` differs from upstream code.
+`src/native/run.rs::check_redraw_requests` differs from upstream code.
 It starts from `ControlFlow::Wait` and drops redraw requests for invisible
 windows before selecting `Poll`. On Windows an invisible window does not
 deliver the requested `WM_PAINT`; the original loop leaves `Poll` active with
@@ -19,3 +19,9 @@ and idle CPU after at least one delayed redraw deadline has elapsed.
 
 Remove this override when upgrading to an eframe version with an equivalent
 fix, after rerunning that smoke test.
+
+`src/native/epi_integration.rs::EpiIntegration::new` also respects an explicitly
+hidden initial viewport instead of unconditionally showing it after its first
+paint. Normal startup leaves `visible` unspecified and retains the original
+behavior. This permits `build.bat -BackgroundOnly` to verify the application
+without showing or activating its window.

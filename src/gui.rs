@@ -110,52 +110,6 @@ fn combo_key_token(vk: u16) -> String {
     }
 }
 
-fn parse_combo_key(token: &str) -> Option<u16> {
-    let token = token.to_ascii_uppercase();
-    if let [key] = *token.as_bytes() {
-        return key.is_ascii_alphanumeric().then_some(u16::from(key));
-    }
-    if let Some((_, vk)) = NAMED_COMBO_KEYS.iter().find(|(name, _)| *name == token) {
-        return Some(*vk);
-    }
-    if let Some(key) = token
-        .strip_prefix("NUM")
-        .and_then(|n| n.parse::<u16>().ok())
-    {
-        return (key <= 9).then(|| 0x60 + key);
-    }
-    if let Some(key) = token.strip_prefix('F').and_then(|n| n.parse::<u16>().ok()) {
-        return (1..=24).contains(&key).then(|| 0x70 + key - 1);
-    }
-    token
-        .strip_prefix("VK")
-        .and_then(|hex| u16::from_str_radix(hex, 16).ok())
-        .filter(|vk| supported_combo_key(*vk))
-}
-
-fn parse_combo_prefix(value: &str, trigger: u16) -> Result<Vec<u16>, String> {
-    let mut prefix = Vec::new();
-    for token in value
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | '、' | '+'))
-        .filter(|part| !part.is_empty())
-    {
-        let Some(vk) = parse_combo_key(token) else {
-            return Err(format!("不支持的按键「{token}」"));
-        };
-        if vk == trigger {
-            return Err("前置键不能与主键相同".to_owned());
-        }
-        if prefix.contains(&vk) {
-            return Err(format!("重复的按键「{token}」"));
-        }
-        if prefix.len() == MAX_COMBO_KEYS {
-            return Err(format!("最多可设置 {MAX_COMBO_KEYS} 个前置键"));
-        }
-        prefix.push(vk);
-    }
-    Ok(prefix)
-}
-
 fn combo_sequence(prefix: &[u16], trigger: u16) -> String {
     prefix
         .iter()
@@ -169,8 +123,16 @@ fn combo_sequence(prefix: &[u16], trigger: u16) -> String {
 struct ComboEdit {
     row: usize,
     trigger: u16,
-    value: String,
+    keys: Vec<u16>,
+    capture_index: Option<usize>,
+    error: String,
     min_intervals_ms: BTreeMap<u16, u32>,
+}
+
+impl ComboEdit {
+    fn capture_tag(&self) -> u64 {
+        0x434F_4D42_0000_0000 | self.row as u64
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -683,6 +645,7 @@ impl TrayExitWatcher {
         tray_window: Option<isize>,
         autostart_menu: Option<(isize, u32)>,
         is_running: Arc<AtomicBool>,
+        workflow_running: Arc<AtomicBool>,
         active_profile: Arc<RwLock<Option<String>>>,
         preferences: Arc<RwLock<AppPreferences>>,
         status: Arc<RwLock<String>>,
@@ -732,7 +695,8 @@ impl TrayExitWatcher {
                             egui_ctx.request_repaint();
                         }
                         let icon_status = IconStatus {
-                            running: is_running.load(Ordering::Acquire),
+                            running: is_running.load(Ordering::Acquire)
+                                || workflow_running.load(Ordering::Acquire),
                             repeat_enabled,
                         };
                         let name = active_profile
@@ -828,12 +792,17 @@ impl Drop for TrayExitWatcher {
 }
 
 pub struct AutoKeyApp {
+    workflow_tab: bool,
+    workflow_editor: crate::workflow::ui::Editor,
     config: Arc<RwLock<Config>>,
     preferences: Arc<RwLock<AppPreferences>>,
     command_tx: Sender<AppCommand>,
     is_running: Arc<AtomicBool>,
     key_running: Arc<RwLock<Vec<bool>>>,
     active_profile: Arc<RwLock<Option<String>>>,
+    workflow_running: Arc<AtomicBool>,
+    workflow_status: Arc<RwLock<String>>,
+    workflow_profile: Arc<RwLock<Option<String>>>,
     bound_window: Arc<WindowBinding>,
     status: Arc<RwLock<String>>,
     _activation_wake: ActivationWake,
@@ -882,6 +851,9 @@ impl AutoKeyApp {
         is_running: Arc<AtomicBool>,
         key_running: Arc<RwLock<Vec<bool>>>,
         active_profile: Arc<RwLock<Option<String>>>,
+        workflow_running: Arc<AtomicBool>,
+        workflow_status: Arc<RwLock<String>>,
+        workflow_profile: Arc<RwLock<Option<String>>>,
         bound_window: Arc<WindowBinding>,
         status: Arc<RwLock<String>>,
         activation_handle: isize,
@@ -916,6 +888,7 @@ impl AutoKeyApp {
             tray_window,
             tray.as_ref().map(TrayController::autostart_menu),
             is_running.clone(),
+            workflow_running.clone(),
             active_profile.clone(),
             preferences.clone(),
             status.clone(),
@@ -929,11 +902,16 @@ impl AutoKeyApp {
             .then(|| Instant::now() + Duration::from_millis(750));
         Self {
             config,
+            workflow_tab: false,
+            workflow_editor: Default::default(),
             preferences,
             command_tx,
             is_running,
             key_running,
             active_profile,
+            workflow_running,
+            workflow_status,
+            workflow_profile,
             bound_window,
             status,
             _activation_wake: ActivationWake::spawn(activation_handle, egui_context),
@@ -968,6 +946,7 @@ impl AutoKeyApp {
             self.profile_revision = revision;
             self.profile_name_edit = self.preferences.read().selected_config.clone();
             self.combo_edit = None;
+            self.workflow_editor.reset();
             self.cancel_capture();
         }
     }
@@ -1039,24 +1018,42 @@ impl AutoKeyApp {
                         ],
                         egui::Stroke::new(1.3, CARD_BG),
                     );
-                    ui.label(
-                        egui::RichText::new(crate::obfstr!("调度器"))
-                            .strong()
-                            .size(if short { 15.0 } else { 18.0 })
-                            .color(TEXT_PRIMARY),
-                    );
+                    for (tab, label, running, shortcut) in [
+                        (false, "自动按键", self.is_running.load(Ordering::Acquire), "左 Alt"),
+                        (true, "任务编排", self.workflow_running.load(Ordering::Acquire), "Ctrl+Shift+X"),
+                    ] {
+                        let selected = self.workflow_tab == tab;
+                        let button = egui::Button::new(egui::RichText::new(label).color(TEXT_PRIMARY))
+                            .fill(if running { ACCENT_BLUE_SOFT } else { egui::Color32::WHITE })
+                            .stroke(egui::Stroke::new(if selected { 1.5 } else { 1.0 },
+                                if selected { ACCENT_BLUE } else { BORDER }));
+                        if ui.add(button).on_hover_text(format!("{shortcut} 启停；{}", if running { "正在运行" } else { "未运行" })).clicked() {
+                            if !tab { self.workflow_editor.suspend(); }
+                            self.cancel_capture();
+                            self.workflow_tab = tab;
+                        }
+                    }
                     if short {
                         ui.add_space(6.0);
                         self.settings_strip(ui, true);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let running = self.is_running.load(Ordering::Acquire);
-                        if action_button(ui, running)
-                            .on_hover_text("左 Alt 启停自动调度，不影响手动连发")
+                        let running = if self.workflow_tab { self.workflow_running.load(Ordering::Acquire) }
+                            else { self.is_running.load(Ordering::Acquire) };
+                        if ui
+                            .add_enabled_ui(running || !self.workflow_tab || !self.workflow_editor.busy(), |ui| {
+                                action_button(ui, running)
+                            })
+                            .inner
+                            .on_hover_text(
+                                "仅启停当前模块。自动按键：左 Alt；任务编排：Ctrl+Shift+X。两个模块可同时运行。",
+                            )
                             .clicked()
                         {
                             let _ = self.command_tx.send(if running {
-                                AppCommand::Stop
+                                if self.workflow_tab { AppCommand::StopWorkflow } else { AppCommand::StopAutomatic }
+                            } else if self.workflow_tab {
+                                AppCommand::StartWorkflow
                             } else {
                                 AppCommand::Start
                             });
@@ -1405,10 +1402,33 @@ impl AutoKeyApp {
         let Some(mut edit) = self.combo_edit.take() else {
             return;
         };
+        let tag = edit.capture_tag();
+        if let Some(key) = self.key_capture.take_external(tag) {
+            if let Some(index) = edit.capture_index.take() {
+                edit.error = if !supported_combo_key(key) {
+                    "此按键不能用于组合".into()
+                } else if key == edit.trigger {
+                    "前置键不能与主键相同".into()
+                } else if edit
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .any(|(i, vk)| i != index && *vk == key)
+                {
+                    "前置键不能重复".into()
+                } else {
+                    if let Some(existing) = edit.keys.get_mut(index) {
+                        *existing = key;
+                    } else if edit.keys.len() < MAX_COMBO_KEYS {
+                        edit.keys.push(key);
+                    }
+                    String::new()
+                };
+            }
+        }
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
-        let mut parsed = Ok(Vec::new());
         egui::Window::new(format!("{} 键的组合", combo_key_token(edit.trigger)))
             .id(egui::Id::new("combo_editor"))
             .open(&mut open)
@@ -1418,17 +1438,58 @@ impl AutoKeyApp {
             .show(ctx, |ui| {
                 ui.set_min_width(300.0);
                 ui.label("前置键（按下顺序）");
-                ui.add(
-                    egui::TextEdit::singleline(&mut edit.value)
-                        .desired_width(310.0)
-                        .char_limit(96)
-                        .hint_text("A D G"),
-                )
-                .on_hover_text("按顺序填入前置键，用空格分隔。支持 A–Z、0–9、F1–F24、LEFT 等方向、ENTER、SPACE 和 NUM0–NUM9。");
-                parsed = parse_combo_prefix(&edit.value, edit.trigger);
-                match &parsed {
-                    Ok(keys) if !keys.is_empty() => {
-                        ui.label(combo_sequence(keys, edit.trigger));
+                ui.small("点击添加或某个按键，再按一次要录入的键。上下箭头调整顺序。");
+                let mut remove = None;
+                let mut move_key = None;
+                for (index, key) in edit.keys.iter().copied().enumerate() {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}.", index + 1));
+                            let recording = self.key_capture.external_active(tag) && edit.capture_index == Some(index);
+                            if ui.button(if recording { "请按一个键…".into() } else { crate::hotkey::key_display_name(key) }).clicked()
+                                && self.key_capture.arm_external(tag) {
+                                    edit.capture_index = Some(index);
+                                    edit.error.clear();
+                            }
+                            if ui.add_enabled(index > 0, subtle_button("↑")).clicked() {
+                                move_key = Some((index, index - 1));
+                            }
+                            if ui.add_enabled(index + 1 < edit.keys.len(), subtle_button("↓")).clicked() {
+                                move_key = Some((index, index + 1));
+                            }
+                            if ui.add(subtle_button("删除")).clicked() {
+                                remove = Some(index);
+                            }
+                        });
+                    });
+                }
+                if let Some(index) = remove {
+                    self.key_capture.cancel_external(tag);
+                    edit.capture_index = None;
+                    edit.keys.remove(index);
+                }
+                if let Some((from, to)) = move_key {
+                    self.key_capture.cancel_external(tag);
+                    edit.capture_index = None;
+                    edit.keys.swap(from, to);
+                }
+                ui.horizontal(|ui| {
+                    let recording = self.key_capture.external_active(tag) && edit.capture_index == Some(edit.keys.len());
+                    if ui.add_enabled(edit.keys.len() < MAX_COMBO_KEYS, subtle_button(if recording { "请按一个键…" } else { "＋ 添加按键" })).clicked()
+                        && self.key_capture.arm_external(tag) {
+                            edit.capture_index = Some(edit.keys.len());
+                            edit.error.clear();
+                    }
+                    if self.key_capture.external_active(tag) && ui.add(subtle_button("取消录制")).clicked() {
+                        self.key_capture.cancel_external(tag);
+                        edit.capture_index = None;
+                    }
+                });
+                if !edit.error.is_empty() {
+                    ui.colored_label(STOP_RED, &edit.error);
+                }
+                if !edit.keys.is_empty() {
+                        ui.label(combo_sequence(&edit.keys, edit.trigger));
                         egui::Grid::new("combo_min_intervals")
                             .num_columns(2)
                             .min_col_width(100.0)
@@ -1438,7 +1499,7 @@ impl AutoKeyApp {
                                     "距离上次按下不足此间隔时，本轮组合跳过该键。其他成员和独立行照常发送。0 表示不限。",
                                 );
                                 ui.end_row();
-                                for vk in keys.iter().copied().chain(Some(edit.trigger)) {
+                                for vk in edit.keys.iter().copied().chain(Some(edit.trigger)) {
                                     ui.label(combo_key_token(vk));
                                     ui.push_id(vk, |ui| {
                                         let interval = edit.min_intervals_ms.entry(vk).or_default();
@@ -1462,43 +1523,42 @@ impl AutoKeyApp {
                                     ui.end_row();
                                 }
                             });
-                    }
-                    Ok(_) => {
+                } else {
                         ui.label(format!("仅 {}", combo_key_token(edit.trigger)));
-                    }
-                    Err(error) => {
-                        ui.colored_label(STOP_RED, error);
-                    }
                 }
                 ui.horizontal(|ui| {
-                    save = ui.add_enabled(parsed.is_ok(), subtle_button("保存组合")).clicked();
+                    save = ui.add_enabled(!self.key_capture.external_active(tag), subtle_button("保存组合")).clicked();
                     if ui.add(subtle_button("清空")).clicked() {
-                        edit.value.clear();
+                        self.key_capture.cancel_external(tag);
+                        edit.capture_index = None;
+                        edit.keys.clear();
                         edit.min_intervals_ms.clear();
                     }
                     cancel = ui.add(subtle_button("取消")).clicked();
                 });
             });
         if save {
-            if let Ok(keys) = parsed {
-                let mut config = self.config.write();
-                if let Some(row) = config
-                    .keys
-                    .get_mut(edit.row)
-                    .filter(|row| row.vk_code == edit.trigger)
-                {
-                    if row.combo_prefix.is_empty() && !keys.is_empty() {
-                        row.combo_enabled = true;
-                        row.rapid_fire = true;
-                    }
-                    row.combo_prefix = keys;
-                    row.combo_min_interval_ms = edit.min_intervals_ms;
-                    row.sanitize_combo();
-                    crate::resident::settings_changed();
+            self.key_capture.cancel_external(tag);
+            let keys = edit.keys;
+            let mut config = self.config.write();
+            if let Some(row) = config
+                .keys
+                .get_mut(edit.row)
+                .filter(|row| row.vk_code == edit.trigger)
+            {
+                if row.combo_prefix.is_empty() && !keys.is_empty() {
+                    row.combo_enabled = true;
+                    row.rapid_fire = true;
                 }
+                row.combo_prefix = keys;
+                row.combo_min_interval_ms = edit.min_intervals_ms;
+                row.sanitize_combo();
+                crate::resident::settings_changed();
             }
         } else if open && !cancel && !ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.combo_edit = Some(edit);
+        } else {
+            self.key_capture.cancel_external(tag);
         }
     }
 
@@ -1716,13 +1776,9 @@ impl AutoKeyApp {
                                         row: index,
                                         trigger: key.vk_code,
                                         min_intervals_ms: key.combo_min_interval_ms.clone(),
-                                        value: key
-                                            .combo_prefix
-                                            .iter()
-                                            .copied()
-                                            .map(combo_key_token)
-                                            .collect::<Vec<_>>()
-                                            .join(" "),
+                                        keys: key.combo_prefix.clone(),
+                                        capture_index: None,
+                                        error: String::new(),
                                     });
                                 }
 
@@ -1845,13 +1901,22 @@ impl AutoKeyApp {
                             egui::Color32::from_rgb(255, 244, 232),
                         );
                     }
-                    if let Some(name) = self.active_profile.read().as_ref() {
+                    let active_profile = if self.workflow_tab {
+                        self.workflow_profile.read()
+                    } else {
+                        self.active_profile.read()
+                    };
+                    if let Some(name) = active_profile.as_ref() {
                         if name != &self.preferences.read().selected_config {
                             status_chip(ui, &format!("正在执行: {name}"), MINT, MINT_SOFT);
                         }
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let status = self.status.read();
+                        let status = if self.workflow_tab {
+                            self.workflow_status.read()
+                        } else {
+                            self.status.read()
+                        };
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&*status)
@@ -1913,7 +1978,8 @@ impl eframe::App for AutoKeyApp {
         }
 
         let icon_status = IconStatus {
-            running: self.is_running.load(Ordering::Acquire),
+            running: self.is_running.load(Ordering::Acquire)
+                || self.workflow_running.load(Ordering::Acquire),
             repeat_enabled: crate::resident::master_enabled(),
         };
         let state = (icon_status, self.displayed_profile());
@@ -1999,11 +2065,24 @@ impl eframe::App for AutoKeyApp {
         self.render_status_bar(ctx);
         if self.close_save.is_none() {
             self.render_settings(ctx);
-            self.render_key_table(ctx);
+            if self.workflow_tab {
+                self.workflow_editor.show(
+                    ctx,
+                    &mut self.config.write().workflow,
+                    &self.bound_window,
+                    self.workflow_running.load(Ordering::Acquire),
+                    &self.preferences.read().selected_config,
+                    &self.command_tx,
+                    &self.key_capture,
+                );
+            } else {
+                self.render_key_table(ctx);
+            }
         }
         let repaint_after = if self.close_save.is_some() {
             Duration::from_millis(25)
         } else if self.is_running.load(Ordering::Acquire)
+            || self.workflow_running.load(Ordering::Acquire)
             || self.key_capture.active_slot().is_some()
         {
             Duration::from_millis(200)
@@ -2022,6 +2101,9 @@ pub fn run_gui(
     is_running: Arc<AtomicBool>,
     key_running: Arc<RwLock<Vec<bool>>>,
     active_profile: Arc<RwLock<Option<String>>>,
+    workflow_running: Arc<AtomicBool>,
+    workflow_status: Arc<RwLock<String>>,
+    workflow_profile: Arc<RwLock<Option<String>>>,
     bound_window: Arc<WindowBinding>,
     status: Arc<RwLock<String>>,
     activation_handle: isize,
@@ -2054,6 +2136,10 @@ pub fn run_gui(
         .with_title(title)
         .with_app_id(crate::APP_USER_MODEL_ID)
         .with_icon(icon);
+    // Explicit isolated smoke runs must never activate or expose a desktop window.
+    if crate::background_smoke() {
+        viewport = viewport.with_active(false).with_visible(false);
+    }
 
     // Restore window position if previously saved
     if pos_x.is_finite() && pos_y.is_finite() {
@@ -2069,6 +2155,7 @@ pub fn run_gui(
             builder.with_msg_hook(move |message| {
                 // Winit supplies a live Win32 MSG before translating or dispatching it.
                 let message = unsafe { &*message.cast::<MSG>() };
+                crate::workflow::ui::native_message(message);
                 releases.message(message);
                 window_messages.handle_message(message)
             });
@@ -2099,6 +2186,9 @@ pub fn run_gui(
                 is_running,
                 key_running,
                 active_profile,
+                workflow_running,
+                workflow_status,
+                workflow_profile,
                 bound_window,
                 status,
                 activation_handle,

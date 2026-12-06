@@ -12,16 +12,14 @@ echo Running tests...
 cargo test --locked --all-targets
 if errorlevel 1 exit /b 1
 
-echo Closing any existing AutoKeyRust instance from this project...
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CD%\scripts\publish.ps1" -StopOnly
-if errorlevel 1 exit /b 1
-
 echo Building release executable...
 cargo build --locked --release
 if errorlevel 1 exit /b 1
 
 echo Running startup and hotkey smoke checks...
-if /i "%~1"=="-LifecycleOnly" (
+if /i "%~1"=="-BackgroundOnly" (
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CD%\scripts\packaged-startup-smoke.ps1" -ExePath "%CD%\target\release\AutoKeyRust.exe" -BackgroundOnly
+) else if /i "%~1"=="-LifecycleOnly" (
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CD%\scripts\packaged-startup-smoke.ps1" -ExePath "%CD%\target\release\AutoKeyRust.exe" -LifecycleOnly
 ) else (
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CD%\scripts\packaged-startup-smoke.ps1" -ExePath "%CD%\target\release\AutoKeyRust.exe"

@@ -18,6 +18,8 @@ fn fixture() -> AutoKeyApp {
     }
 
     AutoKeyApp {
+        workflow_tab: false,
+        workflow_editor: Default::default(),
         config: Arc::new(RwLock::new(config)),
         preferences: Arc::new(RwLock::new(AppPreferences {
             selected_config: PROFILE.to_owned(),
@@ -27,6 +29,9 @@ fn fixture() -> AutoKeyApp {
         is_running: Arc::new(AtomicBool::new(false)),
         key_running: Arc::new(RwLock::new(vec![false; KEY_SLOT_COUNT])),
         active_profile: Arc::new(RwLock::new(None)),
+        workflow_running: Arc::new(AtomicBool::new(false)),
+        workflow_status: Arc::new(RwLock::new("任务编排未运行".into())),
+        workflow_profile: Arc::new(RwLock::new(None)),
         bound_window: Arc::new(WindowBinding::default()),
         status: Arc::new(RwLock::new("Ready".to_owned())),
         _activation_wake: ActivationWake {
@@ -96,6 +101,7 @@ struct Layout {
     app: AutoKeyApp,
     size: egui::Vec2,
     scale: f32,
+    textures: BTreeMap<egui::TextureId, egui::ColorImage>,
 }
 
 impl Layout {
@@ -114,6 +120,7 @@ impl Layout {
             app: fixture(),
             size,
             scale,
+            textures: BTreeMap::new(),
         }
     }
 
@@ -128,12 +135,45 @@ impl Layout {
             .get_mut(&input.viewport_id)
             .unwrap()
             .native_pixels_per_point = Some(self.scale);
-        self.ctx.run(input, |ctx| {
+        let output = self.ctx.run(input, |ctx| {
             self.app.render_header(ctx);
             self.app.render_status_bar(ctx);
             self.app.render_settings(ctx);
-            self.app.render_key_table(ctx);
-        })
+            if self.app.workflow_tab {
+                self.app.workflow_editor.show(
+                    ctx,
+                    &mut self.app.config.write().workflow,
+                    &self.app.bound_window,
+                    self.app.workflow_running.load(Ordering::Acquire),
+                    PROFILE,
+                    &self.app.command_tx,
+                    &self.app.key_capture,
+                );
+            } else {
+                self.app.render_key_table(ctx);
+            }
+        });
+        for (id, delta) in &output.textures_delta.set {
+            let image = match &delta.image {
+                egui::ImageData::Color(image) => (**image).clone(),
+                egui::ImageData::Font(image) => egui::ColorImage {
+                    size: image.size,
+                    pixels: image.srgba_pixels(None).collect(),
+                },
+            };
+            if let Some([x, y]) = delta.pos {
+                let target = self.textures.get_mut(id).unwrap();
+                for row in 0..image.size[1] {
+                    let start = (y + row) * target.size[0] + x;
+                    target.pixels[start..start + image.size[0]].copy_from_slice(
+                        &image.pixels[row * image.size[0]..(row + 1) * image.size[0]],
+                    );
+                }
+            } else {
+                self.textures.insert(*id, image);
+            }
+        }
+        output
     }
 
     fn stable_frame(&mut self) -> egui::FullOutput {
@@ -391,6 +431,379 @@ fn minimum_window_fits_at_typical_windows_dpi_scales() {
     }
 }
 
+fn workflow_click(layout: &mut Layout, label: &str) {
+    let output = layout.stable_frame();
+    let text = painted_text(&output)
+        .into_iter()
+        .find(|t| t.contents == label)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {label}; visible={:?}",
+                painted_text(&output)
+                    .iter()
+                    .map(|t| t.contents)
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_visible(
+        &text,
+        Rect::from_min_size(pos2(0.0, 0.0), layout.size),
+        layout.size,
+    );
+    layout.click(text.rect.center());
+}
+fn add_keyboard_step(layout: &mut Layout, value: &str) {
+    workflow_click(layout, "＋ 添加步骤");
+    workflow_click(layout, "键盘事件\n录制实际按键，按顺序发送");
+    for (index, key) in value.to_ascii_uppercase().bytes().enumerate() {
+        layout.app.workflow_editor.inject_key(index, u16::from(key));
+        layout.stable_frame();
+    }
+    workflow_click(layout, "确认步骤");
+}
+#[test]
+fn workflow_dialogs_commit_in_order_and_cancel_without_leaving_empty_steps() {
+    let mut layout = Layout::new(vec2(1000.0, 760.0), 1.25);
+    let (tx, rx) = std::sync::mpsc::channel();
+    layout.app.command_tx = tx;
+    layout.app.workflow_tab = true;
+    workflow_click(&mut layout, "＋ 新建任务");
+    assert!(
+        layout.app.config.read().workflow.tasks.is_empty(),
+        "new task remains a draft"
+    );
+    add_keyboard_step(&mut layout, "ABCDEFG");
+    workflow_click(&mut layout, "＋ 添加步骤");
+    workflow_click(&mut layout, "识图点击\n粘贴图片，匹配后点击中心");
+    workflow_click(&mut layout, "取消");
+    add_keyboard_step(&mut layout, "second");
+    workflow_click(&mut layout, "上移");
+    workflow_click(&mut layout, "保存任务");
+    {
+        let config = layout.app.config.read();
+        let task = &config.workflow.tasks[0];
+        assert_eq!(task.repeat_count, 1);
+        assert_eq!(task.steps.len(), 2);
+        assert!(
+            matches!(&task.steps[0].action,crate::workflow::Action::KeySequence{keys,..} if keys==&[83,69,67,79,78,68])
+        );
+        assert!(
+            matches!(&task.steps[1].action,crate::workflow::Action::KeySequence{keys,..} if keys==&[65,66,67,68,69,70,71])
+        );
+    }
+    workflow_click(&mut layout, "运行任务");
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        AppCommand::StartTask(layout.app.config.read().workflow.tasks[0].id)
+    );
+    assert!(rx.try_recv().is_err());
+    workflow_click(&mut layout, "查看步骤");
+    workflow_click(&mut layout, "删除步骤");
+    workflow_click(&mut layout, "取消");
+    assert_eq!(
+        layout.app.config.read().workflow.tasks[0].steps.len(),
+        2,
+        "cancel task is transactional"
+    );
+}
+
+#[test]
+fn workflow_image_dialog_pastes_original_pixels_only_after_confirmation() {
+    let mut layout = Layout::new(vec2(1000.0, 900.0), 1.0);
+    layout.app.workflow_tab = true;
+    workflow_click(&mut layout, "＋ 新建任务");
+    add_keyboard_step(&mut layout, "ABCDEFG");
+    workflow_click(&mut layout, "＋ 添加步骤");
+    workflow_click(&mut layout, "识图点击\n粘贴图片，匹配后点击中心");
+    let pixels = image::RgbaImage::from_fn(11, 7, |x, y| {
+        image::Rgba([(x * 17) as u8, (y * 31) as u8, 0, 255])
+    });
+    let picture = crate::workflow::Picture::from_image("fixture".into(), &pixels).unwrap();
+    layout.app.workflow_editor.inject_paste(picture.clone());
+    workflow_click(
+        &mut layout,
+        "点击此空白区域，然后 Ctrl+V 粘贴图片\n也可按 V 或点击下方粘贴按钮",
+    );
+    layout.frame(vec![egui::Event::Key {
+        key: egui::Key::V,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        },
+    }]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let output = layout.stable_frame();
+        if painted_text(&output)
+            .iter()
+            .any(|t| t.contents == "图片已粘贴，确认步骤后保存。")
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    workflow_click(&mut layout, "确认步骤");
+    workflow_click(&mut layout, "保存任务");
+    let config = layout.app.config.read();
+    let steps = &config.workflow.tasks[0].steps;
+    assert_eq!(steps.len(), 2);
+    let crate::workflow::Action::ImageClick { templates, .. } = &steps[1].action else {
+        panic!()
+    };
+    assert_eq!(templates, &[picture]);
+    assert_eq!(templates[0].decode().unwrap(), pixels);
+}
+
+#[test]
+fn workflow_key_duration_and_release_modes_survive_the_dialog() {
+    use crate::workflow::{Action, KeyMode};
+    let mut layout = Layout::new(vec2(1000.0, 760.0), 1.0);
+    layout.app.workflow_tab = true;
+    workflow_click(&mut layout, "＋ 新建任务");
+    for mode in [KeyMode::Tap, KeyMode::Hold, KeyMode::Down, KeyMode::Up] {
+        workflow_click(&mut layout, "＋ 添加步骤");
+        workflow_click(&mut layout, "键盘事件\n录制实际按键，按顺序发送");
+        layout.app.workflow_editor.inject_key(0, 0x11);
+        let output = layout.stable_frame();
+        assert!(painted_text(&output)
+            .iter()
+            .all(|t| t.contents != "按住时间"));
+        workflow_click(
+            &mut layout,
+            match mode {
+                KeyMode::Tap => "按一下",
+                KeyMode::Hold => "按住后松开",
+                KeyMode::Down => "按下不松开",
+                KeyMode::Up => "松开",
+            },
+        );
+        let output = layout.stable_frame();
+        assert_eq!(
+            painted_text(&output)
+                .iter()
+                .any(|t| t.contents == "按住时间"),
+            mode == KeyMode::Hold
+        );
+        if mode == KeyMode::Hold {
+            let label = painted_text(&output)
+                .into_iter()
+                .find(|t| t.contents == "按住时间")
+                .unwrap()
+                .rect;
+            let field = painted_text(&output)
+                .into_iter()
+                .find(|t| {
+                    t.contents == "1.0 秒" && (t.rect.center().y - label.center().y).abs() < 3.0
+                })
+                .expect("default one-second hold control")
+                .rect
+                .center();
+            layout.click(field);
+            layout.frame(vec![egui::Event::Text("2.5".into())]);
+            layout.frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        workflow_click(&mut layout, "确认步骤");
+    }
+    workflow_click(&mut layout, "保存任务");
+    let config = layout.app.config.read();
+    let task = &config.workflow.tasks[0];
+    task.workflow().validate_key_flow().unwrap();
+    let steps = &task.steps;
+    assert_eq!(steps.len(), 4);
+    for (step, expected) in
+        steps
+            .iter()
+            .zip([KeyMode::Tap, KeyMode::Hold, KeyMode::Down, KeyMode::Up])
+    {
+        let Action::KeySequence {
+            keys,
+            mode,
+            hold_ms,
+            ..
+        } = &step.action
+        else {
+            panic!("recorded action")
+        };
+        assert_eq!(*mode, expected);
+        assert_eq!(keys, &[0x11]);
+        assert_eq!(
+            *hold_ms,
+            if expected == KeyMode::Hold {
+                2500
+            } else {
+                1000
+            }
+        );
+    }
+}
+
+#[test]
+fn workflow_drafts_survive_tab_switches_and_allow_starting_automatic_keys() {
+    use crate::workflow::Action;
+    let mut layout = Layout::new(vec2(1000.0, 760.0), 1.0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    layout.app.command_tx = tx;
+    layout.app.workflow_tab = true;
+    workflow_click(&mut layout, "＋ 新建任务");
+    add_keyboard_step(&mut layout, "ABC");
+    workflow_click(&mut layout, "＋ 添加步骤");
+    workflow_click(&mut layout, "键盘事件\n录制实际按键，按顺序发送");
+    layout.app.workflow_editor.inject_key(0, 0x87);
+    layout.stable_frame();
+
+    workflow_click(&mut layout, "自动按键");
+    assert!(!layout.app.workflow_tab);
+    assert!(layout.app.workflow_editor.busy(), "draft remains pending");
+    workflow_click(&mut layout, "启动");
+    assert_eq!(rx.try_recv().unwrap(), AppCommand::Start);
+    assert!(rx.try_recv().is_err());
+    workflow_click(&mut layout, "任务编排");
+    assert!(painted_text(&layout.stable_frame())
+        .iter()
+        .any(|text| text.contents == "F24键"));
+    workflow_click(&mut layout, "确认步骤");
+    workflow_click(&mut layout, "保存任务");
+    let config = layout.app.config.read();
+    let steps = &config.workflow.tasks[0].steps;
+    assert_eq!(steps.len(), 2);
+    assert!(matches!(&steps[0].action, Action::KeySequence { keys, .. } if keys==&[65,66,67]));
+    assert!(matches!(&steps[1].action, Action::KeySequence { keys, .. } if keys==&[0x87]));
+}
+
+#[test]
+fn workflow_mouse_and_image_dialogs_share_click_options() {
+    use crate::workflow::{Action, ClickMethod, MouseTarget};
+    fn edit_wait(layout: &mut Layout) {
+        let output = layout.stable_frame();
+        let texts = painted_text(&output);
+        for label in [
+            "点击方式",
+            "自动兼容",
+            "窗口消息",
+            "同步消息",
+            "无障碍控件",
+            "接收位置",
+            "子控件",
+            "绑定窗口",
+            "按住时间",
+        ] {
+            assert!(
+                texts.iter().all(|text| text.contents != label),
+                "{label} must be chosen internally"
+            );
+        }
+        let label = texts
+            .iter()
+            .find(|text| text.contents == "移动后等待")
+            .unwrap()
+            .rect;
+        let field = texts
+            .iter()
+            .find(|text| {
+                text.contents == "100 毫秒" && (text.rect.center().y - label.center().y).abs() < 3.0
+            })
+            .expect("default 100 ms move wait")
+            .rect
+            .center();
+        layout.click(field);
+        layout.frame(vec![egui::Event::Text("250".into())]);
+        layout.frame(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(painted_text(&layout.stable_frame())
+            .iter()
+            .any(|text| text.contents == "250 毫秒"));
+    }
+    let mut layout = Layout::new(vec2(1000.0, 900.0), 1.0);
+    layout.app.workflow_tab = true;
+    workflow_click(&mut layout, "＋ 新建任务");
+    workflow_click(&mut layout, "＋ 添加步骤");
+    workflow_click(&mut layout, "鼠标事件\n点击坐标或移动到指定位置");
+    edit_wait(&mut layout);
+    workflow_click(&mut layout, "移动到此处");
+    assert!(painted_text(&layout.stable_frame())
+        .iter()
+        .all(|t| t.contents != "移动后等待"));
+    workflow_click(&mut layout, "左键点击");
+    workflow_click(&mut layout, "确认步骤");
+    workflow_click(&mut layout, "＋ 添加步骤");
+    workflow_click(&mut layout, "识图点击\n粘贴图片，匹配后点击中心");
+    edit_wait(&mut layout);
+    let pixels = image::RgbaImage::from_fn(11, 7, |x, y| {
+        image::Rgba([(x * 17) as u8, (y * 31) as u8, 0, 255])
+    });
+    layout
+        .app
+        .workflow_editor
+        .inject_paste(crate::workflow::Picture::from_image("fixture".into(), &pixels).unwrap());
+    workflow_click(&mut layout, "粘贴图片");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if painted_text(&layout.stable_frame())
+            .iter()
+            .any(|t| t.contents == "图片已粘贴，确认步骤后保存。")
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    workflow_click(&mut layout, "确认步骤");
+    workflow_click(&mut layout, "保存任务");
+    let config = layout.app.config.read();
+    let steps = &config.workflow.tasks[0].steps;
+    assert!(
+        matches!(&steps[0].action, Action::Mouse { click, .. } if click.method==ClickMethod::Auto && click.target==MouseTarget::Child && click.hold_ms==40 && click.move_wait_ms==250)
+    );
+    assert!(
+        matches!(&steps[1].action, Action::ImageClick { click, .. } if click.method==ClickMethod::Auto && click.target==MouseTarget::Child && click.hold_ms==40 && click.move_wait_ms==250)
+    );
+}
+
+#[test]
+fn compact_click_options_fit_and_preview_without_desktop() {
+    let size = vec2(880.0, 470.0);
+    let mut layout = Layout::new(size, 1.0);
+    layout.app.workflow_tab = true;
+    workflow_click(&mut layout, "＋ 新建任务");
+    for (kind, file) in [
+        (
+            "鼠标事件\n点击坐标或移动到指定位置",
+            "mouse-options-880.png",
+        ),
+        (
+            "识图点击\n粘贴图片，匹配后点击中心",
+            "image-options-880.png",
+        ),
+    ] {
+        workflow_click(&mut layout, "＋ 添加步骤");
+        workflow_click(&mut layout, kind);
+        let output = layout.stable_frame();
+        for label in ["移动后等待", "100 毫秒", "确认步骤", "取消"] {
+            let text = painted_text(&output)
+                .into_iter()
+                .find(|text| text.contents == label)
+                .unwrap_or_else(|| panic!("missing {label} in {kind}"));
+            assert_visible(&text, Rect::from_min_size(pos2(0.0, 0.0), size), size);
+        }
+        save_layout_png(&layout, output, file);
+        workflow_click(&mut layout, "取消");
+    }
+}
+
 #[test]
 fn shared_chinese_font_keeps_glyphs_when_dpi_changes() {
     if !CHINESE_FONT_CANDIDATES
@@ -423,13 +836,78 @@ fn header_has_one_button_with_the_current_run_action() {
         let (commands, received) = std::sync::mpsc::channel();
         layout.app.command_tx = commands;
         let screen = Rect::from_min_size(pos2(0.0, 0.0), size);
-        for (running, label, expected) in [
-            (false, "启动", AppCommand::Start),
-            (true, "停止", AppCommand::Stop),
+        for (selected_workflow, automatic, workflow) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
         ] {
-            layout.app.is_running.store(running, Ordering::Release);
+            layout.app.workflow_tab = selected_workflow;
+            layout.app.is_running.store(automatic, Ordering::Release);
+            layout
+                .app
+                .workflow_running
+                .store(workflow, Ordering::Release);
+            let running = if selected_workflow {
+                workflow
+            } else {
+                automatic
+            };
+            let label = if running { "停止" } else { "启动" };
+            let expected = match (selected_workflow, running) {
+                (false, false) => AppCommand::Start,
+                (false, true) => AppCommand::StopAutomatic,
+                (true, false) => AppCommand::StartWorkflow,
+                (true, true) => AppCommand::StopWorkflow,
+            };
             let output = layout.stable_frame();
             let texts = painted_text(&output);
+            for (tab, running) in [("自动按键", automatic), ("任务编排", workflow)] {
+                let center = texts
+                    .iter()
+                    .find(|text| text.contents == tab)
+                    .unwrap()
+                    .rect
+                    .center();
+                fn fills_at(
+                    shape: &egui::Shape,
+                    point: egui::Pos2,
+                    fills: &mut Vec<(f32, egui::Color32)>,
+                ) {
+                    match shape {
+                        egui::Shape::Vec(shapes) => {
+                            for shape in shapes {
+                                fills_at(shape, point, fills);
+                            }
+                        }
+                        egui::Shape::Rect(rect)
+                            if rect.rect.contains(point)
+                                && rect.fill != egui::Color32::TRANSPARENT =>
+                        {
+                            fills.push((rect.rect.area(), rect.fill))
+                        }
+                        _ => {}
+                    }
+                }
+                let mut fills = Vec::new();
+                for clipped in &output.shapes {
+                    fills_at(&clipped.shape, center, &mut fills);
+                }
+                fills.sort_by(|a, b| a.0.total_cmp(&b.0));
+                assert_eq!(
+                    fills.first().map(|(_, fill)| *fill),
+                    Some(if running {
+                        ACCENT_BLUE_SOFT
+                    } else {
+                        egui::Color32::WHITE
+                    }),
+                    "{tab} must show its own run state regardless of selected tab"
+                );
+            }
             let run_labels = texts
                 .iter()
                 .filter(|text| {
@@ -519,10 +997,14 @@ fn saves_and_removes_an_ordered_combo_from_its_trigger_row() {
         .rect
         .center();
     let opened = layout.click(settings);
-    let input = find(&opened, "A D G");
-    let focused = layout.click(input);
-    assert!(focused.platform_output.ime.is_some());
-    layout.frame(vec![egui::Event::Text("A D G".to_owned())]);
+    find(&opened, "＋ 添加按键");
+    for key in [65, 68, 71] {
+        let edit = layout.app.combo_edit.as_mut().unwrap();
+        edit.capture_index = Some(edit.keys.len());
+        let tag = edit.capture_tag();
+        layout.app.key_capture.inject_external_result(tag, key);
+        layout.stable_frame();
+    }
     let preview = layout.stable_frame();
     find(&preview, "A → D → G → S");
     find(&preview, "最短间隔（秒）");
@@ -589,4 +1071,147 @@ fn saves_and_removes_an_ordered_combo_from_its_trigger_row() {
         .combo_min_interval_ms
         .is_empty());
     assert!(layout.app.config.read().keys[row].rapid_fire);
+}
+
+// CPU-only rendering of actual egui triangles: no window, GPU or desktop input.
+fn save_layout_png(layout: &Layout, output: egui::FullOutput, name: &str) {
+    let width = layout.size.x as u32;
+    let height = layout.size.y as u32;
+    let mut rgba = image::RgbaImage::from_pixel(width, height, image::Rgba([246, 248, 251, 255]));
+    for primitive in layout.ctx.tessellate(output.shapes, 1.0) {
+        let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive else {
+            continue;
+        };
+        let Some(texture) = layout.textures.get(&mesh.texture_id) else {
+            continue;
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            let v = [
+                mesh.vertices[tri[0] as usize],
+                mesh.vertices[tri[1] as usize],
+                mesh.vertices[tri[2] as usize],
+            ];
+            let minx = v
+                .iter()
+                .map(|v| v.pos.x)
+                .fold(f32::INFINITY, f32::min)
+                .max(primitive.clip_rect.min.x)
+                .max(0.0)
+                .floor() as u32;
+            let maxx = v
+                .iter()
+                .map(|v| v.pos.x)
+                .fold(f32::NEG_INFINITY, f32::max)
+                .min(primitive.clip_rect.max.x)
+                .min(width as f32)
+                .ceil() as u32;
+            let miny = v
+                .iter()
+                .map(|v| v.pos.y)
+                .fold(f32::INFINITY, f32::min)
+                .max(primitive.clip_rect.min.y)
+                .max(0.0)
+                .floor() as u32;
+            let maxy = v
+                .iter()
+                .map(|v| v.pos.y)
+                .fold(f32::NEG_INFINITY, f32::max)
+                .min(primitive.clip_rect.max.y)
+                .min(height as f32)
+                .ceil() as u32;
+            let cross = |a: egui::Pos2, b: egui::Pos2, c: egui::Pos2| {
+                (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+            };
+            let area = cross(v[0].pos, v[1].pos, v[2].pos);
+            if area.abs() < 0.0001 {
+                continue;
+            }
+            for y in miny..maxy {
+                for x in minx..maxx {
+                    let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                    let weights = [
+                        cross(v[1].pos, v[2].pos, p) / area,
+                        cross(v[2].pos, v[0].pos, p) / area,
+                        cross(v[0].pos, v[1].pos, p) / area,
+                    ];
+                    if weights.iter().any(|w| *w < -0.00001) {
+                        continue;
+                    }
+                    let u = (0..3).map(|i| weights[i] * v[i].uv.x).sum::<f32>();
+                    let t = (0..3).map(|i| weights[i] * v[i].uv.y).sum::<f32>();
+                    let tx = (u * texture.size[0] as f32)
+                        .floor()
+                        .clamp(0.0, (texture.size[0] - 1) as f32)
+                        as usize;
+                    let ty = (t * texture.size[1] as f32)
+                        .floor()
+                        .clamp(0.0, (texture.size[1] - 1) as f32)
+                        as usize;
+                    let tex = texture.pixels[ty * texture.size[0] + tx].to_array();
+                    let mut color = [0.0; 4];
+                    for c in 0..4 {
+                        color[c] = (0..3)
+                            .map(|i| weights[i] * v[i].color.to_array()[c] as f32)
+                            .sum::<f32>()
+                            * tex[c] as f32
+                            / 255.0;
+                    }
+                    let pixel = rgba.get_pixel_mut(x, y);
+                    let alpha = color[3] / 255.0;
+                    for c in 0..3 {
+                        pixel[c] =
+                            (color[c] + pixel[c] as f32 * (1.0 - alpha)).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/workflow-preview");
+    std::fs::create_dir_all(&path).unwrap();
+    rgba.save(path.join(name)).unwrap();
+}
+#[test]
+fn workflow_preview_and_compact_dialogs_fit_without_desktop() {
+    use crate::workflow::{Action, Step, Task};
+    for size in [
+        vec2(1000.0, 760.0),
+        vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+    ] {
+        let mut layout = Layout::new(size, 1.0);
+        layout.app.workflow_tab = true;
+        layout.app.config.write().workflow.tasks = (0..10)
+            .map(|i| Task {
+                name: format!("示例任务 {}", i + 1),
+                steps: vec![Step::new(Action::KeySequence {
+                    keys: vec![65, 66, 67, 68, 69, 70, 71],
+                    interval_ms: 10,
+                    mode: crate::workflow::KeyMode::Tap,
+                    hold_ms: 1000,
+                })],
+                ..Default::default()
+            })
+            .collect();
+        let out = layout.stable_frame();
+        save_layout_png(&layout, out, &format!("tasks-{}.png", size.x));
+        workflow_click(&mut layout, "查看步骤");
+        let out = layout.stable_frame();
+        for label in ["保存任务", "取消", "＋ 添加步骤"] {
+            let text = painted_text(&out)
+                .into_iter()
+                .find(|t| t.contents == label)
+                .unwrap();
+            assert_visible(&text, Rect::from_min_size(pos2(0.0, 0.0), size), size);
+        }
+        save_layout_png(&layout, out, &format!("steps-{}.png", size.x));
+        workflow_click(&mut layout, "编辑");
+        let out = layout.stable_frame();
+        for label in ["确认步骤", "取消"] {
+            let text = painted_text(&out)
+                .into_iter()
+                .find(|t| t.contents == label)
+                .unwrap();
+            assert_visible(&text, Rect::from_min_size(pos2(0.0, 0.0), size), size);
+        }
+        save_layout_png(&layout, out, &format!("keyboard-{}.png", size.x));
+    }
 }

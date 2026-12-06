@@ -223,7 +223,8 @@ impl EpiIntegration {
             persist_window: native_options.persist_window,
             app_icon_setter,
             beginning: Instant::now(),
-            is_first_frame: true,
+            // Preserve an explicitly hidden initial viewport (isolated background smoke).
+            is_first_frame: native_options.viewport.visible != Some(false),
         }
     }
 

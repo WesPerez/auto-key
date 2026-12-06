@@ -112,6 +112,7 @@ pub fn supported_combo_key(key: u16) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub workflow: crate::workflow::TaskBook,
     #[serde(alias = "Keys")]
     pub keys: Vec<KeyConfig>,
     #[serde(alias = "IndependentLoop")]
@@ -137,6 +138,7 @@ impl Default for Config {
 
         Self {
             keys,
+            workflow: Default::default(),
             independent_loop: true,
             global_random_delay: 100,
             rapid_interval_ms: DEFAULT_RAPID_INTERVAL_MS,
@@ -497,6 +499,7 @@ fn read_config_file(path: &Path) -> Result<Config> {
     let mut config = if value.get("Keys").is_some() {
         let legacy: LegacyConfig = serde_json::from_value(value)?;
         Config {
+            workflow: Default::default(),
             keys: legacy.keys,
             independent_loop: legacy.independent_loop,
             global_random_delay: legacy.global_random_delay,
@@ -706,6 +709,7 @@ mod tests {
     #[test]
     fn sanitizes_invalid_values_without_disabling_rows() {
         let mut config = Config {
+            workflow: Default::default(),
             keys: vec![KeyConfig {
                 combo_enabled: true,
                 rapid_fire: false,
