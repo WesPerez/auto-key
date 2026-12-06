@@ -27,6 +27,8 @@ pub fn recording_in(hwnd: isize) -> bool {
 struct Recording {
     slot: Option<usize>,
     result: Option<(usize, u16)>,
+    external: Option<u64>,
+    external_result: Option<(u64, u16)>,
     swallow_until_up: Option<u16>,
 }
 
@@ -45,22 +47,28 @@ impl Recording {
         if !down {
             return false;
         }
-        let Some(slot) = self.slot else {
-            return false;
-        };
-        if system_shortcut {
-            self.slot = None;
+        if self.slot.is_none() && self.external.is_none() {
             return false;
         }
-        if is_modifier(key) || !(1..=254).contains(&key) || matches!(key, PROCESS_KEY | PACKET_KEY)
+        if system_shortcut {
+            self.slot = None;
+            self.external = None;
+            return false;
+        }
+        if is_modifier(key) && self.external.is_none()
+            || !(1..=254).contains(&key)
+            || matches!(key, PROCESS_KEY | PACKET_KEY)
         {
             return false;
         }
         if repeat {
             return true;
         }
-        self.slot = None;
-        self.result = Some((slot, if key == ESCAPE { 0 } else { key }));
+        if let Some(tag) = self.external.take() {
+            self.external_result = Some((tag, key));
+        } else if let Some(slot) = self.slot.take() {
+            self.result = Some((slot, if key == ESCAPE { 0 } else { key }));
+        }
         self.swallow_until_up = Some(key);
         true
     }
@@ -99,7 +107,7 @@ impl WindowKeyCapture {
             && crate::window::find_own_hwnd() == Some(front)
         {
             self.0.borrow_mut().hwnd = front;
-            if self.active_slot().is_some() {
+            if self.is_armed() {
                 ARMED_WINDOW.store(front, Ordering::Release);
             }
         }
@@ -113,8 +121,75 @@ impl WindowKeyCapture {
         }
         state.recording.slot = Some(slot);
         state.recording.result = None;
+        state.recording.external = None;
+        state.recording.external_result = None;
         ARMED_WINDOW.store(state.hwnd, Ordering::Release);
         true
+    }
+
+    /// Capture a physical virtual key for a modal editor, separately from the
+    /// original key slots. Escape is a real key in this channel.
+    pub fn arm_external(&self, tag: u64) -> bool {
+        self.arm_external_in_window(tag, self.current_window())
+    }
+
+    fn arm_external_in_window(&self, tag: u64, foreground: isize) -> bool {
+        let mut state = self.0.borrow_mut();
+        if state.hwnd == 0 || foreground != state.hwnd {
+            return false;
+        }
+        state.recording.slot = None;
+        state.recording.result = None;
+        state.recording.external = Some(tag);
+        state.recording.external_result = None;
+        ARMED_WINDOW.store(state.hwnd, Ordering::Release);
+        true
+    }
+
+    pub fn external_active(&self, tag: u64) -> bool {
+        self.0.borrow().recording.external == Some(tag)
+    }
+
+    pub fn take_external(&self, tag: u64) -> Option<u16> {
+        let mut state = self.0.borrow_mut();
+        if state
+            .recording
+            .external_result
+            .is_some_and(|(owner, _)| owner == tag)
+        {
+            state.recording.external_result.take().map(|(_, key)| key)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_external_result(&self, tag: u64, key: u16) {
+        let mut state = self.0.borrow_mut();
+        state.recording.external = None;
+        state.recording.external_result = Some((tag, key));
+        ARMED_WINDOW.store(0, Ordering::Release);
+    }
+
+    pub fn cancel_external(&self, tag: u64) {
+        let mut state = self.0.borrow_mut();
+        if state.recording.external == Some(tag) {
+            state.recording.external = None;
+            state.recording.swallow_until_up = None;
+            ARMED_WINDOW.store(0, Ordering::Release);
+        }
+        if state
+            .recording
+            .external_result
+            .is_some_and(|(owner, _)| owner == tag)
+        {
+            state.recording.external_result = None;
+        }
+    }
+
+    fn is_armed(&self) -> bool {
+        let state = self.0.borrow();
+        state.recording.slot.is_some() || state.recording.external.is_some()
     }
 
     pub fn cancel(&self) {
@@ -125,6 +200,7 @@ impl WindowKeyCapture {
     pub fn cancel_unfinished(&self) {
         let mut state = self.0.borrow_mut();
         state.recording.slot = None;
+        state.recording.external = None;
         state.recording.swallow_until_up = None;
         // A native keydown accepted while focused still belongs to this slot
         // if the window lost focus before the next redraw.
@@ -194,7 +270,10 @@ impl WindowKeyCapture {
         }
         {
             let state = self.0.borrow();
-            if state.recording.slot.is_none() && state.recording.swallow_until_up.is_none() {
+            if state.recording.slot.is_none()
+                && state.recording.external.is_none()
+                && state.recording.swallow_until_up.is_none()
+            {
                 return false;
             }
         }
@@ -205,9 +284,10 @@ impl WindowKeyCapture {
             if hwnd == 0 || hwnd != state.hwnd {
                 return false;
             }
-            let was_armed = state.recording.slot.is_some();
+            let was_armed = state.recording.slot.is_some() || state.recording.external.is_some();
             let handled = if front != hwnd {
                 state.recording.slot = None;
+                state.recording.external = None;
                 state.recording.swallow_until_up = None;
                 false
             } else if !from_shortcut || was_armed {
@@ -235,7 +315,8 @@ impl WindowKeyCapture {
             } else {
                 false
             };
-            let finished = was_armed && state.recording.slot.is_none();
+            let finished =
+                was_armed && state.recording.slot.is_none() && state.recording.external.is_none();
             if finished {
                 ARMED_WINDOW.store(0, Ordering::Release);
             }
@@ -262,6 +343,76 @@ mod tests {
     use crate::config::{KeyConfig, KEY_SLOT_COUNT};
     use parking_lot::RwLock;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
+
+    #[test]
+    fn external_capture_is_tagged_and_never_changes_the_original_key_slots() {
+        const EDITOR: isize = 808;
+        let capture = WindowKeyCapture::default();
+        capture.attach(EDITOR, egui::Context::default());
+        let config = RwLock::new(Config::default());
+        let original = config.read().clone();
+        let message = |vk, message, flags| MSG {
+            hwnd: HWND(EDITOR as *mut _),
+            message,
+            wParam: WPARAM(vk),
+            lParam: LPARAM(flags),
+            ..Default::default()
+        };
+        let dispatch = |msg: &MSG| capture.handle_message_with(msg, || EDITOR, |_| false, |_| 0);
+
+        assert!(capture.arm_external_in_window(7, EDITOR));
+        assert!(capture.external_active(7));
+        assert!(dispatch(&message(0x63, WM_KEYDOWN, PREVIOUS_KEY_STATE)));
+        assert_eq!(capture.take_external(7), None);
+        assert!(dispatch(&message(0x63, WM_KEYDOWN, 0)));
+        capture.apply_result(&config);
+        assert_eq!(*config.read(), original);
+        assert_eq!(capture.take_external(8), None);
+        assert_eq!(capture.take_external(7), Some(0x63));
+        assert!(dispatch(&message(0x63, WM_KEYUP, 0)));
+        assert!(!capture.external_active(7));
+
+        assert!(capture.arm_external_in_window(9, EDITOR));
+        assert!(dispatch(&message(usize::from(ESCAPE), WM_KEYDOWN, 0)));
+        capture.cancel_unfinished();
+        assert_eq!(capture.take_external(9), Some(ESCAPE));
+        assert_eq!(*config.read(), original);
+
+        assert!(capture.arm_external_in_window(12, EDITOR));
+        assert!(dispatch(&message(0x11, WM_KEYDOWN, 0)));
+        assert_eq!(capture.take_external(12), Some(0x11));
+
+        assert!(capture.arm_external_in_window(10, EDITOR));
+        capture.cancel_external(9);
+        assert!(capture.external_active(10));
+        capture.cancel_external(10);
+        assert!(!capture.is_armed());
+        assert!(!dispatch(&message(0x41, WM_KEYDOWN, 0)));
+
+        assert!(capture.arm_external_in_window(11, EDITOR));
+        capture.cancel_unfinished();
+        assert!(!dispatch(&message(0x42, WM_KEYDOWN, 0)));
+        assert_eq!(capture.take_external(11), None);
+    }
+
+    #[test]
+    fn external_capture_rearming_discards_an_old_editors_completed_result() {
+        const EDITOR: isize = 909;
+        let capture = WindowKeyCapture::default();
+        capture.attach(EDITOR, egui::Context::default());
+        let msg = MSG {
+            hwnd: HWND(EDITOR as *mut _),
+            message: RECORD_SHORTCUT_KEY_MESSAGE,
+            wParam: WPARAM(0x58),
+            ..Default::default()
+        };
+        assert!(capture.arm_external_in_window(1, EDITOR));
+        assert!(capture.handle_message_with(&msg, || EDITOR, |_| false, |_| 0));
+        assert!(capture.arm_external_in_window(2, EDITOR));
+        assert_eq!(capture.take_external(1), None);
+        assert!(capture.handle_message_with(&msg, || EDITOR, |_| false, |_| 0));
+        assert_eq!(capture.take_external(2), Some(0x58));
+    }
 
     #[test]
     fn window_messages_record_into_armed_slot_and_round_trip_without_a_global_hook() {

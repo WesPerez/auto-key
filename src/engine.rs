@@ -47,6 +47,28 @@ pub struct AutomationEngine {
     worker: Option<JoinHandle<()>>,
     shutdown: std::sync::mpsc::Sender<AppCommand>,
     active_profile: Arc<RwLock<Option<String>>>,
+    workflow_running: Arc<AtomicBool>,
+    workflow_status: Arc<RwLock<String>>,
+    workflow_profile: Arc<RwLock<Option<String>>>,
+}
+
+struct ModeWorkers {
+    automatic_tx: std::sync::mpsc::Sender<AppCommand>,
+    workflow_tx: std::sync::mpsc::Sender<AppCommand>,
+    automatic: Option<JoinHandle<()>>,
+    workflow: Option<JoinHandle<()>>,
+}
+impl Drop for ModeWorkers {
+    fn drop(&mut self) {
+        let _ = self.automatic_tx.send(AppCommand::Exit);
+        let _ = self.workflow_tx.send(AppCommand::Exit);
+        if let Some(worker) = self.automatic.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.workflow.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl AutomationEngine {
@@ -63,46 +85,153 @@ impl AutomationEngine {
         profile_edit_gate: Arc<Mutex<()>>,
         output: Arc<OutputGate>,
     ) -> Result<Self> {
-        let panic_running = is_running.clone();
-        let panic_key_running = key_running.clone();
-        let panic_status = status.clone();
         let active_profile = Arc::new(RwLock::new(None));
-        let worker_active_profile = active_profile.clone();
+        let workflow_running = Arc::new(AtomicBool::new(false));
+        let workflow_status = Arc::new(RwLock::new("任务编排已停止".to_owned()));
+        let workflow_profile = Arc::new(RwLock::new(None));
+        let (automatic_tx, automatic_rx) = std::sync::mpsc::channel();
+        let (workflow_tx, workflow_rx) = std::sync::mpsc::channel();
+        let automatic_worker = {
+            let config = config.clone();
+            let is_running = is_running.clone();
+            let key_running = key_running.clone();
+            let bound_window = bound_window.clone();
+            let status = status.clone();
+            let preferences = preferences.clone();
+            let profile_edit_gate = profile_edit_gate.clone();
+            let output = output.clone();
+            let active_profile = active_profile.clone();
+            thread::Builder::new()
+                .name(crate::stealth::random_thread_name())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_engine(
+                            automatic_rx,
+                            config,
+                            is_running.clone(),
+                            key_running.clone(),
+                            bound_window,
+                            status.clone(),
+                            preferences,
+                            profile_edit_gate,
+                            &active_profile,
+                            output,
+                        );
+                    }));
+                    is_running.store(false, Ordering::Release);
+                    *active_profile.write() = None;
+                    key_running.write().fill(false);
+                    if result.is_err() {
+                        *status.write() = "自动按键线程异常退出".to_owned();
+                    }
+                })
+                .context("无法启动自动按键线程")?
+        };
+        let workflow_worker = {
+            let running = workflow_running.clone();
+            let status = workflow_status.clone();
+            let profile = workflow_profile.clone();
+            match thread::Builder::new()
+                .name(crate::stealth::random_thread_name())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_workflow_engine(
+                            workflow_rx,
+                            config,
+                            &running,
+                            bound_window,
+                            &status,
+                            preferences,
+                            profile_edit_gate,
+                            &profile,
+                            output,
+                        );
+                    }));
+                    running.store(false, Ordering::Release);
+                    *profile.write() = None;
+                    if result.is_err() {
+                        for task in crate::workflow::scheduler::RUNTIME.write().values_mut() {
+                            if task.active {
+                                task.active = false;
+                                task.next_due = None;
+                                task.message = "任务编排线程异常退出".into();
+                            }
+                        }
+                        *status.write() = "任务编排线程异常退出".to_owned();
+                    }
+                }) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    let _ = automatic_tx.send(AppCommand::Exit);
+                    let _ = automatic_worker.join();
+                    return Err(error).context("无法启动任务编排线程");
+                }
+            }
+        };
+        // The router owns both workers, so disconnecting or dropping the public
+        // command channel always terminates and joins both independent modes.
+        let workers = ModeWorkers {
+            automatic_tx,
+            workflow_tx,
+            automatic: Some(automatic_worker),
+            workflow: Some(workflow_worker),
+        };
         let worker = thread::Builder::new()
             .name(crate::stealth::random_thread_name())
             .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_engine(
-                        commands,
-                        config,
-                        is_running,
-                        key_running,
-                        bound_window,
-                        status,
-                        preferences,
-                        profile_edit_gate,
-                        &worker_active_profile,
-                        output,
-                    );
-                }));
-                if result.is_err() {
-                    panic_running.store(false, Ordering::Release);
-                    *worker_active_profile.write() = None;
-                    panic_key_running.write().fill(false);
-                    *panic_status.write() = "调度线程异常退出".to_owned();
+                while let Ok(command) = commands.recv() {
+                    match command {
+                        AppCommand::Start
+                        | AppCommand::StopAutomatic
+                        | AppCommand::ToggleRunning => {
+                            let _ = workers.automatic_tx.send(command);
+                        }
+                        AppCommand::StartWorkflow
+                        | AppCommand::StartTask(_)
+                        | AppCommand::StopTask(_)
+                        | AppCommand::RunTaskOnce(_)
+                        | AppCommand::RunWorkflowStep(..)
+                        | AppCommand::StopWorkflow
+                        | AppCommand::ToggleWorkflow => {
+                            let _ = workers.workflow_tx.send(command);
+                        }
+                        AppCommand::Stop | AppCommand::BindingChanged | AppCommand::Exit => {
+                            let _ = workers.automatic_tx.send(command);
+                            let _ = workers.workflow_tx.send(command);
+                        }
+                    }
+                    if command == AppCommand::Exit {
+                        break;
+                    }
                 }
+                drop(workers);
             })
-            .context("无法启动调度线程")?;
+            .context("无法启动命令路由线程")?;
 
         Ok(Self {
             worker: Some(worker),
             shutdown,
             active_profile,
+            workflow_running,
+            workflow_status,
+            workflow_profile,
         })
     }
 
     pub fn active_profile(&self) -> Arc<RwLock<Option<String>>> {
         self.active_profile.clone()
+    }
+
+    pub fn workflow_running(&self) -> Arc<AtomicBool> {
+        self.workflow_running.clone()
+    }
+
+    pub fn workflow_status(&self) -> Arc<RwLock<String>> {
+        self.workflow_status.clone()
+    }
+
+    pub fn workflow_profile(&self) -> Arc<RwLock<Option<String>>> {
+        self.workflow_profile.clone()
     }
 
     pub fn join(&mut self) {
@@ -142,6 +271,48 @@ enum Control {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_workflow_engine(
+    commands: Receiver<AppCommand>,
+    config: Arc<RwLock<Config>>,
+    is_running: &AtomicBool,
+    bound_window: Arc<window::WindowBinding>,
+    status: &RwLock<String>,
+    preferences: Arc<RwLock<AppPreferences>>,
+    profile_edit_gate: Arc<Mutex<()>>,
+    active_profile: &RwLock<Option<String>>,
+    output: Arc<OutputGate>,
+) {
+    while let Ok(command) = commands.recv() {
+        let initial = match command {
+            AppCommand::Exit => return,
+            AppCommand::ToggleWorkflow => AppCommand::StartWorkflow,
+            AppCommand::StartWorkflow
+            | AppCommand::StartTask(_)
+            | AppCommand::RunTaskOnce(_)
+            | AppCommand::RunWorkflowStep(..) => command,
+            _ => continue,
+        };
+        *active_profile.write() = Some(preferences.read().selected_config.clone());
+        is_running.store(true, Ordering::Release);
+        let exit = crate::workflow::scheduler::run(
+            initial,
+            &commands,
+            &config,
+            &preferences,
+            &profile_edit_gate,
+            &bound_window,
+            &output,
+            status,
+        );
+        is_running.store(false, Ordering::Release);
+        *active_profile.write() = None;
+        if exit {
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_engine(
     commands: Receiver<AppCommand>,
     config: Arc<RwLock<Config>>,
@@ -159,8 +330,15 @@ fn run_engine(
             AppCommand::Start => true,
             AppCommand::ToggleRunning => !is_running.load(Ordering::Acquire),
             AppCommand::Exit => return,
-            AppCommand::BindingChanged => continue,
-            AppCommand::Stop => false,
+            AppCommand::BindingChanged
+            | AppCommand::StartWorkflow
+            | AppCommand::RunWorkflowStep(..)
+            | AppCommand::StartTask(_)
+            | AppCommand::RunTaskOnce(_)
+            | AppCommand::StopTask(_)
+            | AppCommand::ToggleWorkflow
+            | AppCommand::StopWorkflow => continue,
+            AppCommand::Stop | AppCommand::StopAutomatic => false,
         };
         if !should_start {
             set_stopped(&is_running, &key_running, &status, "已停止");
@@ -237,6 +415,18 @@ fn run_engine(
         *active_profile.write() = Some(profile_name);
         is_running.store(true, Ordering::Release);
         crate::alt_diagnostics::engine(source, "started");
+        crate::logging::log_event("automatic_run", &format!(
+            "event=started root={:x} generation={} slots={} independent_loop={} max_loops={} rapid_interval_ms={} per_press_logging=false",
+            run_binding.snapshot.target().hwnd(), run_binding.snapshot.generation(), keys.len(), snapshot.independent_loop, snapshot.max_loops, snapshot.rapid_interval_ms
+        ));
+        for key in &keys {
+            crate::logging::log_event("automatic_config", &format!(
+                "slot={} rapid={} interval_ms={} random_ms={} combo_count={} minimum_hold_ms={:?}",
+                key.index + 1, key.config.rapid_fire, key.config.base_delay, key.config.random_range, key.config.active_combo_prefix().len(),
+                key.config.combo_min_interval_ms.values().collect::<Vec<_>>()
+            ));
+        }
+        let run_started = Instant::now();
         *status.write() = format!("运行中，共 {} 个自动按键", keys.len());
 
         let outcome = {
@@ -254,6 +444,15 @@ fn run_engine(
         key_running.write().fill(false);
         is_running.store(false, Ordering::Release);
         *active_profile.write() = None;
+        crate::logging::log_event(
+            "automatic_run",
+            &format!(
+                "event=finished elapsed_ms={} control={:?} failed={}",
+                run_started.elapsed().as_millis(),
+                outcome.control,
+                outcome.failure.is_some()
+            ),
+        );
         if let Some(failure) = outcome.failure {
             // A queue/permissions error does not make a live window invalid.
             // Clear only an invalid binding and never touch a replacement.
@@ -266,7 +465,7 @@ fn run_engine(
                 }
                 RunFailure::BindingInvalid => "绑定目标已更改，本次运行已停止".to_owned(),
                 RunFailure::Key { index, error } => {
-                    format!("按键 [{}] 发送失败: {error}", keys[index].config.key_name)
+                    format!("按键 [{}] 发送失败: {error:#}", keys[index].config.key_name)
                 }
             };
             crate::logging::log_error("schedule", &message);
@@ -643,6 +842,7 @@ fn run_scheduled_events<T: PressTarget>(
             .max(crate::config::MIN_DELAY_MS)
             .into(),
     );
+    let mut workflow_pause_started = None;
 
     loop {
         // Prioritize a pending stop even if multiple key events are already due.
@@ -659,7 +859,23 @@ fn run_scheduled_events<T: PressTarget>(
             next_binding_check = now + BINDING_CHECK_INTERVAL;
         }
 
+        let workflow_paused = held
+            .target
+            .combo_gate()
+            .is_some_and(|gate| gate.automatic_paused());
+        if workflow_paused {
+            workflow_pause_started.get_or_insert(now);
+        } else if let Some(started) = workflow_pause_started.take() {
+            let paused_for = now.saturating_duration_since(started);
+            for slot in &mut slots {
+                match &mut slot.phase {
+                    Phase::Ready(due) | Phase::Cooldown(due) => *due += paused_for,
+                    _ => {}
+                }
+            }
+        }
         let (master_enabled, master_epoch) = held.target.repeat_master_state();
+        let master_enabled = master_enabled && !workflow_paused;
         let repeat_due =
             sustain.tick(now, (master_enabled, master_epoch), repeat_interval, &slots)?;
         let mut chord_in_progress = false;
@@ -681,6 +897,16 @@ fn run_scheduled_events<T: PressTarget>(
                 } else {
                     slot.phase = Phase::Ready(now);
                 }
+            }
+        }
+
+        // Finish existing tap releases while yielding the next input turn to
+        // the workflow. Do not consume loops or advance queued key rows while
+        // they are paused by another mode's round.
+        if workflow_paused && held.slots.iter().all(Option::is_none) {
+            match wait_for_control(commands, MANUAL_RETRY_INTERVAL, held.target, None) {
+                Control::Continue => continue,
+                control => return Ok(control),
             }
         }
 
@@ -743,6 +969,13 @@ fn run_scheduled_events<T: PressTarget>(
         let slot = &mut slots[index];
         match slot.phase {
             Phase::Ready(scheduled_due) => {
+                if workflow_paused {
+                    match wait_for_control(commands, MANUAL_RETRY_INTERVAL, held.target, None) {
+                        Control::Continue => {}
+                        control => return Ok(control),
+                    }
+                    continue;
+                }
                 let sustained = master_enabled && sustain.eligible(index);
                 let combo = master_enabled && !key.config.active_combo_prefix().is_empty();
                 let interval_start = if independent { scheduled_due } else { now };
@@ -782,6 +1015,14 @@ fn run_scheduled_events<T: PressTarget>(
                             interval_start,
                         };
                     }
+                } else if held
+                    .target
+                    .combo_gate()
+                    .is_some_and(|gate| gate.automatic_paused())
+                {
+                    // The request can arrive between this loop's snapshot and
+                    // the atomic down reservation. Keep this row unconsumed.
+                    slot.phase = Phase::Ready(scheduled_due);
                 } else if independent {
                     slot.phase = Phase::Ready(now + MANUAL_RETRY_INTERVAL);
                 } else {
@@ -901,12 +1142,21 @@ fn finish_press(
 fn queued_control(commands: &Receiver<AppCommand>, target: &impl PressTarget) -> Control {
     loop {
         match commands.try_recv() {
-            Ok(AppCommand::Start) => {}
+            Ok(
+                AppCommand::Start
+                | AppCommand::StartWorkflow
+                | AppCommand::RunWorkflowStep(..)
+                | AppCommand::StartTask(_)
+                | AppCommand::RunTaskOnce(_)
+                | AppCommand::StopTask(_)
+                | AppCommand::StopWorkflow
+                | AppCommand::ToggleWorkflow,
+            ) => {}
             Ok(AppCommand::BindingChanged) if target.still_current() => {}
             Ok(AppCommand::BindingChanged) => return Control::Stop,
             Ok(AppCommand::Exit) | Err(TryRecvError::Disconnected) => return Control::Exit,
             Ok(AppCommand::ToggleRunning) => return alt_stop(),
-            Ok(AppCommand::Stop) => return Control::Stop,
+            Ok(AppCommand::Stop | AppCommand::StopAutomatic) => return Control::Stop,
             Err(TryRecvError::Empty) => return Control::Continue,
         }
     }
@@ -929,12 +1179,22 @@ fn wait_for_control(
         }
     }
     match commands.recv_timeout(duration) {
-        Ok(AppCommand::Start) | Err(RecvTimeoutError::Timeout) => Control::Continue,
+        Ok(
+            AppCommand::Start
+            | AppCommand::StartWorkflow
+            | AppCommand::RunWorkflowStep(..)
+            | AppCommand::StartTask(_)
+            | AppCommand::RunTaskOnce(_)
+            | AppCommand::StopTask(_)
+            | AppCommand::StopWorkflow
+            | AppCommand::ToggleWorkflow,
+        )
+        | Err(RecvTimeoutError::Timeout) => Control::Continue,
         Ok(AppCommand::BindingChanged) if target.still_current() => Control::Continue,
         Ok(AppCommand::BindingChanged) => Control::Stop,
         Ok(AppCommand::Exit) | Err(RecvTimeoutError::Disconnected) => Control::Exit,
         Ok(AppCommand::ToggleRunning) => alt_stop(),
-        Ok(AppCommand::Stop) => Control::Stop,
+        Ok(AppCommand::Stop | AppCommand::StopAutomatic) => Control::Stop,
     }
 }
 
@@ -2187,6 +2447,233 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("engine Drop must wake its idle receiver");
+    }
+
+    #[test]
+    fn modes_run_together_and_each_stop_leaves_the_other_running() {
+        let _scheduler = crate::workflow::scheduler::TEST_LOCK.lock();
+        let _humanizer = humanizer::TEST_LOCK.lock();
+        use crate::input::tests::HiddenWindow;
+        use crate::workflow::{Action, Step, Task, TaskBook};
+        use windows::Win32::Foundation::HWND;
+
+        fn wait_for(mut condition: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !condition() {
+                assert!(
+                    Instant::now() < deadline,
+                    "independent mode state timed out"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn key_down(window: &HiddenWindow, vk: u16) -> bool {
+            let mut found = false;
+            while let Some(message) = window.key_message() {
+                found |= message.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
+                    && message.wParam.0 == usize::from(vk);
+            }
+            found
+        }
+
+        let root = HiddenWindow::create(HWND::default());
+        let running = Arc::new(AtomicBool::new(false));
+        let output = Arc::new(OutputGate::default());
+        let mut config = Config {
+            max_loops: -1,
+            global_random_delay: 0,
+            workflow: TaskBook {
+                tasks: vec![Task {
+                    start_delay_ms: 150,
+                    repeat_count: 0,
+                    interval_ms: 100,
+                    steps: vec![Step {
+                        enabled: true,
+                        delay_ms: 0,
+                        action: Action::Keys {
+                            value: "B".into(),
+                            text: false,
+                            interval_ms: 0,
+                        },
+                    }],
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        };
+        config.keys[0] = KeyConfig {
+            enabled: true,
+            vk_code: 65,
+            key_name: "A".into(),
+            base_delay: 20,
+            random_range: 0,
+            ..Default::default()
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut engine = AutomationEngine::spawn(
+            receiver,
+            sender.clone(),
+            Arc::new(RwLock::new(config)),
+            running.clone(),
+            Arc::new(RwLock::new(vec![false; KEY_SLOT_COUNT])),
+            Arc::new(window::WindowBinding::for_hidden_window(root.0, root.0)),
+            Arc::new(RwLock::new(String::new())),
+            Arc::new(RwLock::new(AppPreferences::default())),
+            Arc::new(Mutex::new(())),
+            output.clone(),
+        )
+        .unwrap();
+        let workflow_running = engine.workflow_running();
+        sender.send(AppCommand::Start).unwrap();
+        wait_for(|| running.load(Ordering::Acquire) && key_down(&root, 65));
+        sender.send(AppCommand::ToggleWorkflow).unwrap();
+        wait_for(|| workflow_running.load(Ordering::Acquire));
+        assert!(running.load(Ordering::Acquire));
+        wait_for(|| key_down(&root, 66));
+        assert!(running.load(Ordering::Acquire));
+
+        sender.send(AppCommand::StopAutomatic).unwrap();
+        wait_for(|| !running.load(Ordering::Acquire));
+        assert!(workflow_running.load(Ordering::Acquire));
+        wait_for(|| key_down(&root, 66));
+
+        sender.send(AppCommand::Start).unwrap();
+        wait_for(|| running.load(Ordering::Acquire) && key_down(&root, 65));
+        sender.send(AppCommand::StopWorkflow).unwrap();
+        wait_for(|| !workflow_running.load(Ordering::Acquire));
+        assert!(running.load(Ordering::Acquire));
+        wait_for(|| key_down(&root, 65));
+
+        // Waiting for a physical hold must remain cancellable and must resume
+        // automatic output as soon as the workflow request is cancelled.
+        output.manual(70, true);
+        sender.send(AppCommand::StartWorkflow).unwrap();
+        wait_for(|| workflow_running.load(Ordering::Acquire) && output.automatic_paused());
+        sender.send(AppCommand::StopWorkflow).unwrap();
+        wait_for(|| !workflow_running.load(Ordering::Acquire));
+        assert!(!output.automatic_paused());
+        assert!(running.load(Ordering::Acquire));
+        output.manual(70, false);
+        wait_for(|| key_down(&root, 65));
+        engine.join();
+        assert!(!running.load(Ordering::Acquire));
+        assert!(!workflow_running.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn workflow_request_releases_sustained_and_combo_holds_before_its_turn() {
+        let _guard = humanizer::TEST_LOCK.lock();
+        for with_combo in [false, true] {
+            let gate = Arc::new(OutputGate::default());
+            let (commands, receiver) = channel();
+            let (notify_down, downs) = channel();
+            let worker_gate = gate.clone();
+            let worker = thread::spawn(move || {
+                let target = FakeTarget {
+                    gate: Some(worker_gate),
+                    notify_down: Some(notify_down),
+                    master: Mutex::new((true, 0)),
+                    ..Default::default()
+                };
+                let mut keys = test_keys(&[83], 20);
+                keys[0].config.rapid_fire = true;
+                if with_combo {
+                    keys[0].config.combo_prefix = vec![65, 68];
+                }
+                let config = Config {
+                    max_loops: -1,
+                    global_random_delay: 0,
+                    ..Default::default()
+                };
+                run_schedule(
+                    &receiver,
+                    &config,
+                    &keys,
+                    &RwLock::new(vec![false; KEY_SLOT_COUNT]),
+                    &target,
+                    || Duration::from_millis(10),
+                )
+            });
+            downs.recv_timeout(Duration::from_secs(3)).unwrap();
+            let mut request = gate.request_workflow();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let lease = loop {
+                if let Some(lease) = request.try_begin() {
+                    break Some(lease);
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(gate.automatic_paused());
+            commands.send(AppCommand::StopAutomatic).unwrap();
+            let outcome = worker.join().unwrap();
+            assert!(
+                lease.is_some(),
+                "automatic holds must yield to a workflow request"
+            );
+            assert_eq!(outcome.control, Control::Stop);
+            assert!(outcome.failure.is_none());
+            drop(lease);
+            drop(request);
+            assert!(!gate.automatic_paused());
+        }
+    }
+
+    #[test]
+    fn workflow_shortcut_runs_selected_task_once_instead_of_legacy_key_loop() {
+        let _scheduler = crate::workflow::scheduler::TEST_LOCK.lock();
+        use crate::input::tests::HiddenWindow;
+        use crate::workflow::{Action, Step, Task, TaskBook};
+        use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+        let root = HiddenWindow::create(HWND::default());
+        let binding = Arc::new(window::WindowBinding::for_hidden_window(root.0, root.0));
+        let config = Config {
+            workflow: TaskBook {
+                tasks: vec![Task {
+                    steps: vec![Step {
+                        enabled: true,
+                        delay_ms: 0,
+                        action: Action::Keys {
+                            value: "ABCDEFG".into(),
+                            text: true,
+                            interval_ms: 0,
+                        },
+                    }],
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let engine = AutomationEngine::spawn(
+            receiver,
+            sender.clone(),
+            Arc::new(RwLock::new(config)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(RwLock::new(vec![false; KEY_SLOT_COUNT])),
+            binding,
+            Arc::new(RwLock::new(String::new())),
+            Arc::new(RwLock::new(AppPreferences::default())),
+            Arc::new(Mutex::new(())),
+            Arc::new(OutputGate::default()),
+        )
+        .unwrap();
+        sender.send(AppCommand::ToggleWorkflow).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut value = String::new();
+        while Instant::now() < deadline && value.len() < 7 {
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, root.0, WM_CHAR, WM_CHAR, PM_REMOVE).as_bool() } {
+                value.push(char::from_u32(msg.wParam.0 as u32).unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(value, "ABCDEFG");
+        drop(engine);
+        let mut msg = MSG::default();
+        assert!(!unsafe { PeekMessageW(&mut msg, root.0, WM_CHAR, WM_CHAR, PM_REMOVE).as_bool() });
     }
 
     #[test]

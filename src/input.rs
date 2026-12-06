@@ -145,12 +145,39 @@ impl ManualReceiver<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct AutomaticReceiver {
     hwnd: isize,
     thread_id: u32,
 }
 
 impl AutomaticReceiver {
+    pub(crate) fn for_recipient(bound: &BoundWindow, recipient: KeyboardTarget) -> Result<Self> {
+        anyhow::ensure!(
+            bound.owns_keyboard_target(recipient),
+            "输入接收控件不属于绑定窗口"
+        );
+        Ok(Self {
+            hwnd: recipient.hwnd.0 as isize,
+            thread_id: recipient.thread_id,
+        })
+    }
+    pub(crate) fn text(&self, bound: &BoundWindow, unit: u16) -> Result<()> {
+        let recipient = KeyboardTarget {
+            hwnd: HWND(self.hwnd as *mut _),
+            thread_id: self.thread_id,
+        };
+        anyhow::ensure!(bound.owns_keyboard_target(recipient), "文字接收控件已失效");
+        unsafe {
+            PostMessageW(
+                recipient.hwnd,
+                WM_CHAR,
+                WPARAM(usize::from(unit)),
+                LPARAM(1),
+            )?;
+        }
+        Ok(())
+    }
     pub(crate) fn for_run(target: &BoundWindow) -> Self {
         let recipient = target.automatic_keyboard_target();
         Self {
