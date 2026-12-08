@@ -9,7 +9,7 @@ if errorlevel 1 (
 )
 
 echo Running tests...
-cargo test --locked --all-targets
+cargo test --locked --workspace --all-targets
 if errorlevel 1 exit /b 1
 
 echo Building release executable...

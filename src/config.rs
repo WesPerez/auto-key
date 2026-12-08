@@ -21,7 +21,7 @@ pub const MAX_DELAY_MS: u32 = 3_600_000;
 pub const MAX_COMBO_KEYS: usize = 8;
 const DEFAULT_RAPID_INTERVAL_MS: u32 = 20;
 pub const DEFAULT_CONFIG_NAME: &str = "默认";
-const DEFAULT_WINDOW_WIDTH: f32 = 960.0;
+const DEFAULT_WINDOW_WIDTH: f32 = 1260.0;
 pub const MIN_WINDOW_WIDTH: f32 = 880.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 470.0;
 
@@ -112,6 +112,9 @@ pub fn supported_combo_key(key: u16) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub image_monitor: crate::monitor::Settings,
+    // Read old profile tasks only for migration. New task edits live in tasks.json.
+    #[serde(skip_serializing_if = "crate::workflow::TaskBook::is_empty")]
     pub workflow: crate::workflow::TaskBook,
     #[serde(alias = "Keys")]
     pub keys: Vec<KeyConfig>,
@@ -138,6 +141,7 @@ impl Default for Config {
 
         Self {
             keys,
+            image_monitor: Default::default(),
             workflow: Default::default(),
             independent_loop: true,
             global_random_delay: 100,
@@ -151,6 +155,9 @@ impl Default for Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
+    pub overlay_visible: bool,
+    /// Physical desktop coordinates of the independent status window.
+    pub overlay_position: Option<[i32; 2]>,
     #[serde(alias = "SelectedConfig")]
     pub selected_config: String,
     #[serde(deserialize_with = "deserialize_window_position")]
@@ -173,6 +180,8 @@ impl PartialEq for AppPreferences {
     fn eq(&self, other: &Self) -> bool {
         let same_position = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
         self.selected_config == other.selected_config
+            && self.overlay_visible == other.overlay_visible
+            && self.overlay_position == other.overlay_position
             && same_position(self.window_x, other.window_x)
             && same_position(self.window_y, other.window_y)
             && self.window_width == other.window_width
@@ -184,6 +193,8 @@ impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             selected_config: DEFAULT_CONFIG_NAME.to_owned(),
+            overlay_visible: false,
+            overlay_position: None,
             window_x: f32::NAN,
             window_y: f32::NAN,
             window_width: DEFAULT_WINDOW_WIDTH,
@@ -241,6 +252,7 @@ impl Default for LegacyConfig {
 
 impl Config {
     pub fn sanitize(&mut self) {
+        self.image_monitor.sanitize();
         self.keys.truncate(KEY_SLOT_COUNT);
         while self.keys.len() < KEY_SLOT_COUNT {
             self.keys.push(KeyConfig::default());
@@ -270,8 +282,9 @@ impl Config {
             .keys
             .iter()
             .any(|key| key.enabled && (1..=254).contains(&key.vk_code))
+            && !self.image_monitor.has_targets()
         {
-            return Some("请至少设置并启用一个按键".to_owned());
+            return Some("请设置并启用按键或监控图片".to_owned());
         }
 
         None
@@ -500,6 +513,7 @@ fn read_config_file(path: &Path) -> Result<Config> {
         let legacy: LegacyConfig = serde_json::from_value(value)?;
         Config {
             workflow: Default::default(),
+            image_monitor: Default::default(),
             keys: legacy.keys,
             independent_loop: legacy.independent_loop,
             global_random_delay: legacy.global_random_delay,
@@ -532,7 +546,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     serde_json::from_str(&content).with_context(|| format!("JSON 格式无效: {}", path.display()))
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -707,8 +721,28 @@ mod tests {
     }
 
     #[test]
+    fn overlay_preferences_round_trip_independently_of_main_window_and_profile() {
+        let old: AppPreferences = serde_json::from_str(r#"{"selected_config":"second"}"#).unwrap();
+        assert!(!old.overlay_visible);
+        assert_eq!(old.overlay_position, None);
+        for shown in [true, false] {
+            let preferences = AppPreferences {
+                overlay_visible: shown,
+                overlay_position: Some([-1600, 220]),
+                ..old.clone()
+            };
+            let restored: AppPreferences =
+                serde_json::from_str(&serde_json::to_string(&preferences).unwrap()).unwrap();
+            assert_eq!(restored, preferences);
+            assert_eq!(restored.selected_config, "second");
+            assert!(restored.window_x.is_nan());
+        }
+    }
+
+    #[test]
     fn sanitizes_invalid_values_without_disabling_rows() {
         let mut config = Config {
+            image_monitor: Default::default(),
             workflow: Default::default(),
             keys: vec![KeyConfig {
                 combo_enabled: true,
@@ -856,6 +890,8 @@ mod tests {
     #[test]
     fn sanitizes_preferences() {
         let mut preferences = AppPreferences {
+            overlay_visible: false,
+            overlay_position: None,
             selected_config: " demo? ".to_owned(),
             window_x: f32::NAN,
             window_y: f32::NAN,

@@ -76,6 +76,7 @@ impl AutomationEngine {
     pub fn spawn(
         commands: Receiver<AppCommand>,
         shutdown: std::sync::mpsc::Sender<AppCommand>,
+        tasks: Arc<RwLock<crate::workflow::TaskBook>>,
         config: Arc<RwLock<Config>>,
         is_running: Arc<AtomicBool>,
         key_running: Arc<RwLock<Vec<bool>>>,
@@ -137,7 +138,7 @@ impl AutomationEngine {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         run_workflow_engine(
                             workflow_rx,
-                            config,
+                            tasks,
                             &running,
                             bound_window,
                             &status,
@@ -180,7 +181,13 @@ impl AutomationEngine {
             .name(crate::stealth::random_thread_name())
             .spawn(move || {
                 while let Ok(command) = commands.recv() {
+                    let Some(command) = crate::workflow::shortcut::route_command(command) else {
+                        continue;
+                    };
                     match command {
+                        AppCommand::StartTaskShortcut(..) => {
+                            unreachable!("shortcut normalized above")
+                        }
                         AppCommand::Start
                         | AppCommand::StopAutomatic
                         | AppCommand::ToggleRunning => {
@@ -188,6 +195,7 @@ impl AutomationEngine {
                         }
                         AppCommand::StartWorkflow
                         | AppCommand::StartTask(_)
+                        | AppCommand::ToggleTask(_)
                         | AppCommand::StopTask(_)
                         | AppCommand::RunTaskOnce(_)
                         | AppCommand::RunWorkflowStep(..)
@@ -273,7 +281,7 @@ enum Control {
 #[allow(clippy::too_many_arguments)]
 fn run_workflow_engine(
     commands: Receiver<AppCommand>,
-    config: Arc<RwLock<Config>>,
+    tasks: Arc<RwLock<crate::workflow::TaskBook>>,
     is_running: &AtomicBool,
     bound_window: Arc<window::WindowBinding>,
     status: &RwLock<String>,
@@ -286,18 +294,20 @@ fn run_workflow_engine(
         let initial = match command {
             AppCommand::Exit => return,
             AppCommand::ToggleWorkflow => AppCommand::StartWorkflow,
+            AppCommand::ToggleTask(id) => AppCommand::StartTask(id),
             AppCommand::StartWorkflow
             | AppCommand::StartTask(_)
+            | AppCommand::StartTaskShortcut(..)
             | AppCommand::RunTaskOnce(_)
             | AppCommand::RunWorkflowStep(..) => command,
             _ => continue,
         };
-        *active_profile.write() = Some(preferences.read().selected_config.clone());
+        *active_profile.write() = None;
         is_running.store(true, Ordering::Release);
         let exit = crate::workflow::scheduler::run(
             initial,
             &commands,
-            &config,
+            &tasks,
             &preferences,
             &profile_edit_gate,
             &bound_window,
@@ -331,10 +341,12 @@ fn run_engine(
             AppCommand::ToggleRunning => !is_running.load(Ordering::Acquire),
             AppCommand::Exit => return,
             AppCommand::BindingChanged
+            | AppCommand::StartTaskShortcut(..)
             | AppCommand::StartWorkflow
             | AppCommand::RunWorkflowStep(..)
             | AppCommand::StartTask(_)
             | AppCommand::RunTaskOnce(_)
+            | AppCommand::ToggleTask(_)
             | AppCommand::StopTask(_)
             | AppCommand::ToggleWorkflow
             | AppCommand::StopWorkflow => continue,
@@ -429,7 +441,41 @@ fn run_engine(
         let run_started = Instant::now();
         *status.write() = format!("运行中，共 {} 个自动按键", keys.len());
 
-        let outcome = {
+        let monitor = match crate::monitor::Session::start(
+            snapshot.image_monitor.clone(),
+            active_profile.read().clone().unwrap_or_default(),
+            config.clone(),
+            preferences.clone(),
+            profile_edit_gate.clone(),
+            bound_window.clone(),
+            run_binding.snapshot.clone(),
+        ) {
+            Ok(monitor) => Some(monitor),
+            Err(error) => {
+                crate::logging::log_error("image_monitor_start", &error);
+                crate::monitor::STATUS.write().message = format!("监控启动失败：{error}");
+                None
+            }
+        };
+
+        let outcome = if keys.is_empty() {
+            // Images can be monitored without emitting any key. This mode lasts
+            // until the common Stop control or binding loss.
+            let control = loop {
+                if !run_binding.still_current() {
+                    break Control::Stop;
+                }
+                let control =
+                    wait_for_control(&commands, Duration::from_millis(100), &run_binding, None);
+                if control != Control::Continue {
+                    break control;
+                }
+            };
+            RunOutcome {
+                control,
+                failure: None,
+            }
+        } else {
             let _resolution = ActiveTimerResolution::acquire();
             run_schedule(
                 &commands,
@@ -443,6 +489,7 @@ fn run_engine(
 
         key_running.write().fill(false);
         is_running.store(false, Ordering::Release);
+        drop(monitor);
         *active_profile.write() = None;
         crate::logging::log_event(
             "automatic_run",
@@ -1147,7 +1194,9 @@ fn queued_control(commands: &Receiver<AppCommand>, target: &impl PressTarget) ->
                 | AppCommand::StartWorkflow
                 | AppCommand::RunWorkflowStep(..)
                 | AppCommand::StartTask(_)
+                | AppCommand::StartTaskShortcut(..)
                 | AppCommand::RunTaskOnce(_)
+                | AppCommand::ToggleTask(_)
                 | AppCommand::StopTask(_)
                 | AppCommand::StopWorkflow
                 | AppCommand::ToggleWorkflow,
@@ -1184,7 +1233,9 @@ fn wait_for_control(
             | AppCommand::StartWorkflow
             | AppCommand::RunWorkflowStep(..)
             | AppCommand::StartTask(_)
+            | AppCommand::StartTaskShortcut(..)
             | AppCommand::RunTaskOnce(_)
+            | AppCommand::ToggleTask(_)
             | AppCommand::StopTask(_)
             | AppCommand::StopWorkflow
             | AppCommand::ToggleWorkflow,
@@ -2430,6 +2481,7 @@ mod tests {
             let engine = AutomationEngine::spawn(
                 receiver,
                 sender.clone(),
+                Arc::new(RwLock::new(Default::default())),
                 Arc::new(RwLock::new(Config::default())),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(RwLock::new(vec![false; KEY_SLOT_COUNT])),
@@ -2513,6 +2565,7 @@ mod tests {
         let mut engine = AutomationEngine::spawn(
             receiver,
             sender.clone(),
+            Arc::new(RwLock::new(config.workflow.clone())),
             Arc::new(RwLock::new(config)),
             running.clone(),
             Arc::new(RwLock::new(vec![false; KEY_SLOT_COUNT])),
@@ -2622,6 +2675,56 @@ mod tests {
     }
 
     #[test]
+    fn image_only_monitor_uses_automatic_start_stop_and_never_sends_keys() {
+        use crate::input::tests::HiddenWindow;
+        use windows::Win32::Foundation::HWND;
+        let root = HiddenWindow::create(HWND::default());
+        let binding = Arc::new(window::WindowBinding::for_hidden_window(root.0, root.0));
+        let running = Arc::new(AtomicBool::new(false));
+        let mut config = Config::default();
+        let image = image::RgbaImage::from_fn(8, 8, |x, y| {
+            image::Rgba([(x * 30) as u8, (y * 30) as u8, 0, 255])
+        });
+        config
+            .image_monitor
+            .add(crate::workflow::Picture::from_image("test".into(), &image).unwrap())
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut engine = AutomationEngine::spawn(
+            receiver,
+            sender.clone(),
+            Arc::new(RwLock::new(Default::default())),
+            Arc::new(RwLock::new(config)),
+            running.clone(),
+            Arc::new(RwLock::new(vec![false; KEY_SLOT_COUNT])),
+            binding.clone(),
+            Arc::new(RwLock::new(String::new())),
+            Arc::new(RwLock::new(AppPreferences::default())),
+            Arc::new(Mutex::new(())),
+            Arc::new(OutputGate::default()),
+        )
+        .unwrap();
+        let wait = |expected| {
+            let until = Instant::now() + Duration::from_secs(3);
+            while running.load(Ordering::Acquire) != expected {
+                assert!(Instant::now() < until, "automatic state did not change");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        sender.send(AppCommand::Start).unwrap();
+        wait(true);
+        sender.send(AppCommand::StopAutomatic).unwrap();
+        wait(false);
+        sender.send(AppCommand::ToggleRunning).unwrap();
+        wait(true);
+        binding.clear();
+        sender.send(AppCommand::BindingChanged).unwrap();
+        wait(false);
+        engine.join();
+        assert!(root.key_message().is_none());
+    }
+
+    #[test]
     fn workflow_shortcut_runs_selected_task_once_instead_of_legacy_key_loop() {
         let _scheduler = crate::workflow::scheduler::TEST_LOCK.lock();
         use crate::input::tests::HiddenWindow;
@@ -2650,6 +2753,7 @@ mod tests {
         let engine = AutomationEngine::spawn(
             receiver,
             sender.clone(),
+            Arc::new(RwLock::new(config.workflow.clone())),
             Arc::new(RwLock::new(config)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(RwLock::new(vec![false; KEY_SLOT_COUNT])),

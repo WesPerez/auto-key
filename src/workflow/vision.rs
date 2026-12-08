@@ -1,7 +1,10 @@
-//! Mean-centered correlation (Screen Watch), with Weaver's separate-peak rejection.
-//! One thread, no score map: Cauchy-Schwarz bounds discard impossible candidates.
-use anyhow::{bail, ensure, Result};
-use image::{GrayImage, RgbaImage};
+//! Both monitoring and workflow recognition use the Screen Watch detector.
+//! Workflow clicks add separate-location rejection after the shared match.
+use crate::image_match::{rgb_frame, run_detection, MATCH_BUSY};
+use anyhow::{ensure, Result};
+use image::RgbaImage;
+use screen_watch_detector::detect::{PreparedDetector, RgbFrame};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
@@ -12,7 +15,6 @@ pub struct Hit {
     pub score: f64,
     pub ambiguous: bool,
 }
-
 impl Hit {
     pub fn center(self) -> (i32, i32) {
         (
@@ -23,120 +25,85 @@ impl Hit {
 }
 
 pub struct Template {
-    width: u32,
-    height: u32,
-    // Largest deviations first make the bound useful for small glyphs on white.
-    samples: Vec<(u32, u32, f64)>,
-    energy: f64,
+    rgb: RgbFrame,
 }
-
 impl Template {
     pub fn new(image: &RgbaImage) -> Result<Self> {
-        let gray = image::imageops::grayscale(image);
         ensure!(
-            gray.width() >= 3 && gray.height() >= 3,
+            image.width() >= 3 && image.height() >= 3,
             "模板至少需要 3 × 3 像素"
         );
         ensure!(
-            gray.len() <= 512 * 512,
+            image.len() / 4 <= 512 * 512,
             "模板过大，请截取不超过 512 × 512 像素的目标"
         );
-        let mean = gray.as_raw().iter().map(|&v| f64::from(v)).sum::<f64>() / gray.len() as f64;
-        let mut samples: Vec<_> = gray
-            .enumerate_pixels()
-            .map(|(x, y, p)| (x, y, f64::from(p[0]) - mean))
-            .collect();
-        let energy = samples.iter().map(|s| s.2 * s.2).sum::<f64>();
+        let rgb = rgb_frame(image.clone());
+        // A uniformly colored click target cannot identify a unique location.
+        // Faint but textured images are valid, just as they are for monitoring.
+        let first = &rgb.pixels[..3];
         ensure!(
-            energy / gray.len() as f64 >= 4.0,
+            rgb.pixels.chunks_exact(3).any(|p| p != first),
             "模板缺少纹理，请框选包含文字或边缘的区域"
         );
-        samples.sort_unstable_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
-        Ok(Self {
-            width: gray.width(),
-            height: gray.height(),
-            samples,
-            energy,
-        })
+        Ok(Self { rgb })
     }
-
+    #[cfg(test)]
     pub fn find(
         &self,
         image: &RgbaImage,
         threshold: u16,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<Option<Hit>> {
+        Matcher::prepare(std::slice::from_ref(self), threshold)?.find(image, check)
+    }
+}
+
+pub struct Matcher {
+    prepared: Arc<PreparedDetector>,
+    count: usize,
+}
+impl Matcher {
+    pub fn prepare(templates: &[Template], threshold: u16) -> Result<Self> {
+        let prepared = crate::image_match::prepare(
+            templates
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (i as u64, t.rgb.clone())),
+            threshold,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("请添加识图模板"))?;
+        Ok(Self {
+            prepared,
+            count: templates.len(),
+        })
+    }
+    pub fn len(&self) -> usize {
+        self.count
+    }
+    pub fn find(
+        &self,
+        image: &RgbaImage,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Option<Hit>> {
-        ensure!(
-            (500..=1000).contains(&threshold),
-            "匹配阈值必须在 50% 到 100% 之间"
-        );
-        let gray = image::imageops::grayscale(image);
-        if self.width > gray.width() || self.height > gray.height() {
-            return Ok(None);
-        }
-        let mut columns = Columns::new(&gray, self.height, &mut check)?;
-        let cutoff = (f64::from(threshold) / 1000.0 - 0.03).max(0.0);
-        let mut hits = Vec::new();
-        for y in 0..=gray.height() - self.height {
-            check()?;
-            if y > 0 {
-                columns.advance(&gray, y, self.height);
-            }
-            let mut sum: f64 = columns.sum[..self.width as usize].iter().sum();
-            let mut sq: f64 = columns.square[..self.width as usize].iter().sum();
-            for x in 0..=gray.width() - self.width {
-                if x > 0 {
-                    sum +=
-                        columns.sum[(x + self.width - 1) as usize] - columns.sum[(x - 1) as usize];
-                    sq += columns.square[(x + self.width - 1) as usize]
-                        - columns.square[(x - 1) as usize];
-                }
-                if x % 128 == 0 {
-                    check()?;
-                }
-                let count = self.samples.len() as f64;
-                let mean = sum / count;
-                let energy = (sq - sum * mean).max(0.0);
-                if energy < count * 4.0 {
-                    continue;
-                }
-                let denominator = (energy * self.energy).sqrt();
-                let mut dot = 0.0;
-                let mut left_t = self.energy;
-                let mut left_f = energy;
-                let mut rejected = false;
-                for (i, &(tx, ty, t)) in self.samples.iter().enumerate() {
-                    let f = f64::from(gray.as_raw()[((y + ty) * gray.width() + x + tx) as usize])
-                        - mean;
-                    dot += t * f;
-                    left_t -= t * t;
-                    left_f -= f * f;
-                    if i % 16 == 15
-                        && dot + (left_t.max(0.0) * left_f.max(0.0)).sqrt() + 1e-6
-                            < cutoff * denominator
-                    {
-                        rejected = true;
-                        break;
-                    }
-                }
-                if !rejected {
-                    let score = (dot / denominator).clamp(-1.0, 1.0);
-                    if score + 1e-9 >= cutoff {
-                        if hits.len() == 4096 {
-                            bail!("相似目标过多，请缩小搜索区域或重新截取模板");
-                        }
-                        hits.push(Hit {
-                            x,
-                            y,
-                            width: self.width,
-                            height: self.height,
-                            score,
-                            ambiguous: false,
-                        });
-                    }
-                }
-            }
-        }
+        check()?;
+        let frame = image.clone();
+        let prepared = self.prepared.clone();
+        let hits = run_detection(
+            MATCH_BUSY.clone(),
+            move || crate::image_match::scan_visible(&prepared, &frame, true, &[]),
+            &mut check,
+        )??;
+        let hits: Vec<_> = hits
+            .into_iter()
+            .map(|(h, ambiguous)| Hit {
+                x: h.box_xyxy[0],
+                y: h.box_xyxy[1],
+                width: h.box_xyxy[2] - h.box_xyxy[0],
+                height: h.box_xyxy[3] - h.box_xyxy[1],
+                score: h.score as f64,
+                ambiguous,
+            })
+            .collect();
         let Some(mut best) = hits
             .iter()
             .copied()
@@ -144,48 +111,15 @@ impl Template {
         else {
             return Ok(None);
         };
-        if best.score + 1e-9 < f64::from(threshold) / 1000.0 {
-            return Ok(None);
-        }
-        // Full box suppression, as in Weaver: neighboring shoulders are one target.
-        best.ambiguous = hits.iter().any(|h| {
-            (h.x.abs_diff(best.x) >= self.width || h.y.abs_diff(best.y) >= self.height)
-                && best.score - h.score < 0.03
+        best.ambiguous |= hits.iter().any(|h| {
+            h.ambiguous
+                || ((h.x >= best.x + best.width
+                    || best.x >= h.x + h.width
+                    || h.y >= best.y + best.height
+                    || best.y >= h.y + h.height)
+                    && best.score - h.score < 0.03)
         });
         Ok(Some(best))
-    }
-}
-
-// Rolling column sums use O(width) memory instead of two full-frame integral maps.
-struct Columns {
-    sum: Vec<f64>,
-    square: Vec<f64>,
-}
-impl Columns {
-    fn new(image: &GrayImage, height: u32, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
-        let len = image.width() as usize;
-        let mut this = Self {
-            sum: vec![0.0; len],
-            square: vec![0.0; len],
-        };
-        for y in 0..height as usize {
-            check()?;
-            for x in 0..image.width() as usize {
-                let p = f64::from(image.as_raw()[y * image.width() as usize + x]);
-                this.sum[x] += p;
-                this.square[x] += p * p;
-            }
-        }
-        Ok(this)
-    }
-    fn advance(&mut self, image: &GrayImage, y: u32, height: u32) {
-        let width = image.width() as usize;
-        for x in 0..width {
-            let old = f64::from(image.as_raw()[(y - 1) as usize * width + x]);
-            let new = f64::from(image.as_raw()[(y + height - 1) as usize * width + x]);
-            self.sum[x] += new - old;
-            self.square[x] += new * new - old * old;
-        }
     }
 }
 
@@ -236,7 +170,26 @@ mod tests {
     fn matching_is_interruptible() {
         assert!(Template::new(&pattern())
             .unwrap()
-            .find(&RgbaImage::new(200, 200), 950, || bail!("cancel"))
+            .find(&RgbaImage::new(200, 200), 950, || anyhow::bail!("cancel"))
             .is_err());
+    }
+    #[test]
+    #[ignore = "release benchmark; synthetic pixels only"]
+    fn benchmark_shared_click_matcher() {
+        let template = pattern();
+        let matcher = Matcher::prepare(&[Template::new(&template).unwrap()], 950).unwrap();
+        let mut frame = RgbaImage::from_fn(1920, 1080, |x, y| {
+            let v = ((x * 177 + y * 127 + (x * y) % 251) % 256) as u8;
+            image::Rgba([v, v, v, 255])
+        });
+        image::imageops::replace(&mut frame, &template, 1387, 727);
+        let start = std::time::Instant::now();
+        let hit = matcher.find(&frame, || Ok(())).unwrap().unwrap();
+        assert_eq!((hit.x, hit.y), (1387, 727));
+        assert!(!hit.ambiguous);
+        println!(
+            "shared_click_1920x1080_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }

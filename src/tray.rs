@@ -3,10 +3,18 @@ use anyhow::{Context, Result};
 use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+pub(crate) fn sync_overlay_check(menu: (isize, u32), shown: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let flags = MF_BYCOMMAND | if shown { MF_CHECKED } else { MF_UNCHECKED };
+    unsafe { CheckMenuItem(HMENU(menu.0 as *mut _), menu.1, flags.0) != u32::MAX }
+}
+
 pub struct TrayController {
     tray: TrayIcon,
     autostart_item: CheckMenuItem,
     autostart_menu: (isize, u32),
+    overlay_item: CheckMenuItem,
+    overlay_menu: (isize, u32),
 }
 
 impl TrayController {
@@ -22,7 +30,20 @@ impl TrayController {
         );
         let separator = PredefinedMenuItem::separator();
         let exit_item = MenuItem::with_id("exit", "退出", true, None);
-        menu.append_items(&[&show_item, &autostart_item, &separator, &exit_item])?;
+        let overlay_item = CheckMenuItem::with_id(
+            "overlay",
+            "显示悬浮窗",
+            true,
+            crate::overlay::visible(),
+            None,
+        );
+        menu.append_items(&[
+            &show_item,
+            &autostart_item,
+            &separator,
+            &overlay_item,
+            &exit_item,
+        ])?;
         let menu_handle = menu.hpopupmenu();
         let autostart_command = unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetMenuItemID(
@@ -33,6 +54,12 @@ impl TrayController {
         let exit_command = unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetMenuItemID(
                 windows::Win32::UI::WindowsAndMessaging::HMENU(menu.hpopupmenu() as *mut _),
+                4,
+            )
+        };
+        let overlay_command = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetMenuItemID(
+                windows::Win32::UI::WindowsAndMessaging::HMENU(menu_handle as *mut _),
                 3,
             )
         };
@@ -62,12 +89,15 @@ impl TrayController {
             tray,
             autostart_item,
             autostart_menu: (menu_handle, autostart_command),
+            overlay_item,
+            overlay_menu: (menu_handle, overlay_command),
         })
     }
 
     pub fn poll(&self) {
         self.autostart_item
             .set_checked(crate::autostart::is_enabled());
+        self.overlay_item.set_checked(crate::overlay::visible());
     }
 
     pub fn window_handle(&self) -> isize {
@@ -76,6 +106,9 @@ impl TrayController {
 
     pub fn autostart_menu(&self) -> (isize, u32) {
         self.autostart_menu
+    }
+    pub fn overlay_menu(&self) -> (isize, u32) {
+        self.overlay_menu
     }
 }
 
@@ -88,4 +121,25 @@ fn create_icon(status: IconStatus, config_name: &str) -> Result<Icon> {
         crate::icon::ICON_SIZE as u32,
     )
     .context("无法创建托盘图标")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hidden_native_menu_tracks_overlay_show_and_hide() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // Build a native menu without a tray icon, window or input injection.
+        let menu = Menu::new();
+        let item = CheckMenuItem::with_id("overlay", "显示悬浮窗", true, false, None);
+        menu.append(&item).unwrap();
+        let handle = menu.hpopupmenu();
+        let command = unsafe { GetMenuItemID(HMENU(handle as *mut _), 0) };
+        for shown in [true, false, true, false] {
+            assert!(sync_overlay_check((handle, command), shown));
+            let state = unsafe { GetMenuState(HMENU(handle as *mut _), command, MF_BYCOMMAND) };
+            assert_ne!(state, u32::MAX);
+            assert_eq!(state & MF_CHECKED.0 != 0, shown);
+        }
+    }
 }

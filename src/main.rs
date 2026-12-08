@@ -10,10 +10,13 @@ mod hook;
 mod hotkey;
 mod humanizer;
 mod icon;
+mod image_match;
 mod input;
 mod key_capture;
 mod logging;
+mod monitor;
 mod output_gate;
+mod overlay;
 mod profiles;
 mod rapid_fire;
 mod raw_release;
@@ -47,6 +50,7 @@ pub enum AppCommand {
     Start,
     StartWorkflow,
     StartTask(u64),
+    StartTaskShortcut(u64, u64),
     StopTask(u64),
     RunTaskOnce(u64),
     RunWorkflowStep(u64, usize),
@@ -57,6 +61,7 @@ pub enum AppCommand {
     Exit,
     ToggleRunning,
     ToggleWorkflow,
+    ToggleTask(u64),
 }
 
 struct AppState {
@@ -107,7 +112,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let session_log = logging::SessionLog::start();
     let alt_diagnostics = alt_diagnostics::Session::start();
     let mut preferences = config::load_preferences();
-    let (initial_config, initial_status) =
+    let (mut initial_config, initial_status) =
         match config::load_named_config(&preferences.selected_config) {
             Ok(config) => {
                 if let Ok(name) = config::existing_config_name(&preferences.selected_config) {
@@ -135,11 +140,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
+    let tasks = Arc::new(RwLock::new(workflow::store::load()?));
+    workflow::shortcut::publish(&tasks.read());
+    initial_config.workflow = Default::default();
     let state = Arc::new(AppState::new(initial_config, preferences, initial_status));
     let release_recovery = release_recovery::Session::start()?;
     let (command_tx, command_rx) = std::sync::mpsc::channel::<AppCommand>();
     let profile_switcher = profiles::ProfileSwitcher::spawn(
         state.config.clone(),
+        tasks.clone(),
         state.preferences.clone(),
         state.status.clone(),
     )?;
@@ -149,6 +158,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = engine::AutomationEngine::spawn(
         command_rx,
         command_tx.clone(),
+        tasks.clone(),
         state.config.clone(),
         state.is_running.clone(),
         state.key_running.clone(),
@@ -183,7 +193,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         output,
         state.status.clone(),
     )?;
+    let overlay = overlay::Overlay::start(overlay::Source {
+        binding: state.bound_window.clone(),
+        #[cfg(test)]
+        test_cards: None,
+        running: state.is_running.clone(),
+        active_profile: engine.active_profile(),
+        preferences: state.preferences.clone(),
+        profiles: profile_switcher.handle(),
+    })?;
     let gui_result = gui::run_gui(
+        tasks.clone(),
         state.config.clone(),
         state.preferences.clone(),
         command_tx.clone(),
@@ -209,6 +229,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     let _ = command_tx.send(AppCommand::Exit);
+    drop(overlay);
     drop(resident);
     drop(hooks);
     drop(profile_switcher);

@@ -11,15 +11,7 @@ use std::sync::{
 static PASTE_FOCUSED: AtomicBool = AtomicBool::new(false);
 static PASTE_REQUEST: AtomicU64 = AtomicU64::new(0);
 pub fn native_message(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) {
-    use windows::Win32::UI::{
-        Input::KeyboardAndMouse::GetKeyState, WindowsAndMessaging::WM_KEYDOWN,
-    };
-    if PASTE_FOCUSED.load(Ordering::Acquire)
-        && msg.message == WM_KEYDOWN
-        && msg.wParam.0 == 0x56
-        && msg.lParam.0 & (1 << 30) == 0
-        && unsafe { GetKeyState(0x11) } < 0
-    {
+    if PASTE_FOCUSED.load(Ordering::Acquire) && clipboard::native_paste(msg) {
         PASTE_REQUEST.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -79,9 +71,6 @@ impl Editor {
     pub fn busy(&self) -> bool {
         self.draft.is_some() || self.job.is_some()
     }
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
     pub fn suspend(&mut self) {
         self.cancel_key_capture();
         self.job = None;
@@ -94,6 +83,11 @@ impl Editor {
         self.draft = Some(TaskDraft { task, original });
     }
     fn open_step(&mut self, step: Step, index: Option<usize>) {
+        // task_dialog may have temporarily taken the draft. Cancel the recorder
+        // itself before changing editor owners or their generation tags.
+        if let Some(capture) = &self.key_capture {
+            capture.cancel();
+        }
         self.generation = self.generation.wrapping_add(1);
         self.step = Some(StepDraft {
             step,
@@ -118,6 +112,9 @@ impl Editor {
     fn cancel_key_capture(&mut self) {
         if let Some(capture) = &self.key_capture {
             capture.cancel_external(self.capture_tag());
+            if let Some(draft) = &self.draft {
+                capture.cancel_external(draft.task.id ^ 0x53484f5254435554);
+            }
         }
         self.capture_index = None;
     }
@@ -252,7 +249,7 @@ impl Editor {
         book: &mut TaskBook,
         binding: &Arc<WindowBinding>,
         running: bool,
-        profile: &str,
+        _profile: &str,
         commands: &mpsc::Sender<AppCommand>,
         key_capture: &WindowKeyCapture,
     ) {
@@ -260,160 +257,210 @@ impl Editor {
         self.poll();
         PASTE_FOCUSED.store(false, Ordering::Release);
         let runtime = scheduler::RUNTIME.read().clone();
-        let can_start = !running || runtime.values().any(|s| s.active && s.profile == profile);
+        let can_start = true;
         let modal = self.draft.is_some() || self.delete_task.is_some();
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_enabled_ui(!modal, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("任务列表");
-                    ui.label(format!("{} 个任务", book.tasks.len()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(book.tasks.len() < 32, egui::Button::new("＋ 新建任务"))
-                            .clicked()
-                        {
-                            self.open_task(
-                                Task {
-                                    name: format!("任务 {}", book.tasks.len() + 1),
-                                    ..Default::default()
-                                },
-                                None,
-                            );
-                        }
-                        if ui
-                            .add_enabled(
-                                can_start && book.tasks.iter().any(|t| t.enabled),
-                                egui::Button::new("运行勾选任务"),
-                            )
-                            .clicked()
-                        {
-                            let _ = commands.send(AppCommand::StartWorkflow);
-                        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(246, 248, 252))
+                    .inner_margin(16.0),
+            )
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(!modal, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading(
+                            egui::RichText::new("任务列表")
+                                .size(21.0)
+                                .color(Color32::from_rgb(36, 49, 71)),
+                        );
+                        ui.label(format!("{} 个任务", book.tasks.len()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    book.tasks.len() < 32,
+                                    egui::Button::new("＋ 新建任务"),
+                                )
+                                .clicked()
+                            {
+                                self.open_task(
+                                    Task {
+                                        name: format!("任务 {}", book.tasks.len() + 1),
+                                        ..Default::default()
+                                    },
+                                    None,
+                                );
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_start && book.tasks.iter().any(|t| t.enabled),
+                                    egui::Button::new("运行勾选任务"),
+                                )
+                                .clicked()
+                            {
+                                let _ = commands.send(AppCommand::StartWorkflow);
+                            }
+                        });
                     });
-                });
-                ui.label("勾选参与运行的任务。双击任务查看步骤，右键打开更多操作。");
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("tasks")
-                    .show(ui, |ui| {
-                        if book.tasks.is_empty() {
-                            ui.add_space(48.0);
-                            ui.vertical_centered(|ui| {
-                                ui.heading("创建你的第一个任务");
-                                ui.label("按顺序添加键盘、鼠标或识图点击步骤。");
-                            });
-                        }
-                        for task in &mut book.tasks {
-                            let view = runtime.get(&task.id).filter(|s| s.profile == profile);
-                            let active = view.is_some_and(|s| s.active);
-                            ui.push_id(task.id, |ui| {
-                                egui::Frame::none()
-                                    .fill(if self.task == Some(task.id) {
-                                        Color32::from_rgb(234, 243, 255)
-                                    } else {
-                                        Color32::WHITE
-                                    })
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        Color32::from_rgb(226, 231, 238),
-                                    ))
-                                    .rounding(7.0)
-                                    .inner_margin(12.0)
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.add_enabled(
-                                                !active,
-                                                egui::Checkbox::new(&mut task.enabled, ""),
-                                            );
-                                            let response = ui.add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(&task.name)
-                                                        .strong()
-                                                        .size(16.0),
-                                                )
-                                                .frame(false),
-                                            );
-                                            if response.clicked() {
-                                                self.task = Some(task.id);
-                                            }
-                                            if response.double_clicked() {
-                                                self.open_task(task.clone(), Some(task.id));
-                                            }
-                                            response.context_menu(|ui| {
-                                                if ui.button("查看 / 编辑步骤").clicked() {
-                                                    self.open_task(task.clone(), Some(task.id));
-                                                    ui.close_menu();
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        !active,
-                                                        egui::Button::new("删除任务"),
+                    ui.label(
+                        egui::RichText::new(
+                            "独立任务库 · 不随 Ctrl+Z 切换。双击查看步骤，快捷键独立启停。",
+                        )
+                        .color(Color32::from_rgb(109, 120, 138)),
+                    );
+                    ui.separator();
+                    let migration = super::store::migration_note();
+                    if !migration.is_empty() {
+                        ui.colored_label(Color32::from_rgb(180, 106, 40), migration);
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("tasks")
+                        .show(ui, |ui| {
+                            if book.tasks.is_empty() {
+                                ui.add_space(48.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.heading("创建你的第一个任务");
+                                    ui.label("按顺序添加键盘、鼠标或识图点击步骤。");
+                                });
+                            }
+                            for task in &mut book.tasks {
+                                let view = runtime.get(&task.id);
+                                let active = view.is_some_and(|s| s.active);
+                                ui.push_id(task.id, |ui| {
+                                    egui::Frame::none()
+                                        .fill(if self.task == Some(task.id) {
+                                            Color32::from_rgb(234, 243, 255)
+                                        } else {
+                                            Color32::WHITE
+                                        })
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            Color32::from_rgb(226, 231, 238),
+                                        ))
+                                        .rounding(10.0)
+                                        .inner_margin(14.0)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_enabled(
+                                                    !active,
+                                                    egui::Checkbox::new(&mut task.enabled, ""),
+                                                );
+                                                let response = ui.add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(&task.name)
+                                                            .strong()
+                                                            .size(16.0),
                                                     )
-                                                    .clicked()
-                                                {
-                                                    self.delete_task = Some(task.id);
-                                                    ui.close_menu();
+                                                    .frame(false),
+                                                );
+                                                if response.clicked() {
+                                                    self.task = Some(task.id);
                                                 }
-                                            });
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui.button("查看步骤").clicked() {
+                                                if response.double_clicked() {
+                                                    self.open_task(task.clone(), Some(task.id));
+                                                }
+                                                response.context_menu(|ui| {
+                                                    if ui.button("查看 / 编辑步骤").clicked()
+                                                    {
                                                         self.open_task(task.clone(), Some(task.id));
+                                                        ui.close_menu();
                                                     }
-                                                    if active {
-                                                        if ui.button("停止").clicked() {
-                                                            let _ = commands.send(
-                                                                AppCommand::StopTask(task.id),
-                                                            );
-                                                        }
-                                                    } else if ui
+                                                    if ui
                                                         .add_enabled(
-                                                            can_start,
-                                                            egui::Button::new(
-                                                                if task.repeat_count == 0 {
-                                                                    "开始循环"
-                                                                } else {
-                                                                    "运行任务"
-                                                                },
-                                                            ),
+                                                            !active,
+                                                            egui::Button::new("删除任务"),
                                                         )
                                                         .clicked()
                                                     {
-                                                        let _ = commands
-                                                            .send(AppCommand::StartTask(task.id));
+                                                        self.delete_task = Some(task.id);
+                                                        ui.close_menu();
                                                     }
-                                                },
-                                            );
+                                                });
+                                                if ui
+                                                    .small_button(
+                                                        task.shortcut.map_or(
+                                                            "设置快捷键".into(),
+                                                            |key| key.label(),
+                                                        ),
+                                                    )
+                                                    .on_hover_text("打开任务设置，录制独立快捷键")
+                                                    .clicked()
+                                                {
+                                                    self.open_task(task.clone(), Some(task.id));
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui.button("查看步骤").clicked() {
+                                                            self.open_task(
+                                                                task.clone(),
+                                                                Some(task.id),
+                                                            );
+                                                        }
+                                                        if active {
+                                                            if ui.button("停止").clicked() {
+                                                                let _ = commands.send(
+                                                                    AppCommand::StopTask(task.id),
+                                                                );
+                                                            }
+                                                        } else if ui
+                                                            .add_enabled(
+                                                                can_start,
+                                                                egui::Button::new(
+                                                                    if task.repeat_count == 0 {
+                                                                        "开始循环"
+                                                                    } else {
+                                                                        "运行任务"
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            let _ = commands.send(
+                                                                AppCommand::StartTask(task.id),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.label(format!(
+                                                "{} 个步骤  ·  {}  ·  启动延迟 {:.2} 秒",
+                                                task.steps.len(),
+                                                schedule_summary(task),
+                                                task.start_delay_ms as f64 / 1000.0
+                                            ));
+                                            if let Some(error) =
+                                                shortcut::ERRORS.read().get(&task.id)
+                                            {
+                                                ui.colored_label(
+                                                    Color32::from_rgb(190, 60, 60),
+                                                    error,
+                                                );
+                                            }
+                                            if let Some(view) = view {
+                                                ui.colored_label(
+                                                    if active {
+                                                        Color32::from_rgb(24, 96, 174)
+                                                    } else {
+                                                        Color32::from_rgb(100, 110, 124)
+                                                    },
+                                                    format!(
+                                                        "{}  ·  {}",
+                                                        view.activity(Instant::now()),
+                                                        view.progress()
+                                                    ),
+                                                );
+                                            }
                                         });
-                                        ui.label(format!(
-                                            "{} 个步骤  ·  {}  ·  启动延迟 {:.2} 秒",
-                                            task.steps.len(),
-                                            schedule_summary(task),
-                                            task.start_delay_ms as f64 / 1000.0
-                                        ));
-                                        if let Some(view) = view {
-                                            ui.colored_label(
-                                                if active {
-                                                    Color32::from_rgb(24, 96, 174)
-                                                } else {
-                                                    Color32::from_rgb(100, 110, 124)
-                                                },
-                                                format!(
-                                                    "{}  ·  本次已完成 {} 轮",
-                                                    view.message, view.runs
-                                                ),
-                                            );
-                                        }
-                                    });
-                                ui.add_space(8.0);
-                            });
-                        }
-                    });
+                                    ui.add_space(8.0);
+                                });
+                            }
+                        });
+                });
             });
-        });
         if self.draft.is_some() {
-            self.task_dialog(ctx, book, binding, running, profile, &runtime);
+            self.task_dialog(ctx, book, binding, running, "", &runtime);
         }
         if let Some(id) = self.delete_task {
             let mut remove = false;
@@ -431,7 +478,11 @@ impl Editor {
                     });
                 });
             if remove {
+                // A hotkey may have started this task after the dialog opened.
+                // Cancel the scheduler's snapshot as well as deleting the row.
+                let _ = commands.send(AppCommand::StopTask(id));
                 book.tasks.retain(|t| t.id != id);
+                scheduler::RUNTIME.write().remove(&id);
                 self.delete_task = None;
             } else if cancel {
                 self.delete_task = None;
@@ -444,7 +495,7 @@ impl Editor {
         book: &mut TaskBook,
         binding: &Arc<WindowBinding>,
         running: bool,
-        profile: &str,
+        _profile: &str,
         runtime: &std::collections::BTreeMap<u64, scheduler::TaskStatus>,
     ) {
         if self.choosing {
@@ -456,9 +507,7 @@ impl Editor {
             return;
         }
         let mut draft = self.draft.take().unwrap();
-        let active = runtime
-            .get(&draft.task.id)
-            .is_some_and(|s| s.active && s.profile == profile);
+        let active = runtime.get(&draft.task.id).is_some_and(|s| s.active);
         let mut save = false;
         let mut close = false;
         let mut open = true;
@@ -483,6 +532,39 @@ impl Editor {
                             egui::TextEdit::singleline(&mut draft.task.name).desired_width(330.0),
                         );
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("独立快捷键");
+                        let tag = draft.task.id ^ 0x53484f5254435554;
+                        if let Some(capture) = &self.key_capture {
+                            if let Some(key) = capture.take_shortcut(tag) {
+                                if key.key != 0x1b {
+                                    match key.validate() {
+                                        Ok(()) => {
+                                            draft.task.shortcut = Some(key);
+                                            self.message.clear();
+                                        }
+                                        Err(e) => self.message = e.to_string(),
+                                    }
+                                }
+                            }
+                            let armed = capture.external_active(tag);
+                            if ui
+                                .button(if armed {
+                                    "请按快捷键…".into()
+                                } else {
+                                    draft.task.shortcut.map_or("点击录制".into(), |k| k.label())
+                                })
+                                .clicked()
+                            {
+                                capture.arm_shortcut(tag);
+                            }
+                            if ui.small_button("清除").clicked() {
+                                capture.cancel_external(tag);
+                                draft.task.shortcut = None;
+                            }
+                        }
+                        ui.small("再次按下停止此任务");
+                    });
                     ui.horizontal_wrapped(|ui| {
                         ui.label("运行方式");
                         let mut mode = if draft.task.repeat_count == 1 {
@@ -504,11 +586,11 @@ impl Editor {
                             };
                         }
                         if mode == 1 {
-                            ui.add(
+                            crate::gui::normal_numeric_cursor(ui.add(
                                 egui::DragValue::new(&mut draft.task.repeat_count)
                                     .range(2..=1_000_000)
                                     .suffix(" 次"),
-                            );
+                            ));
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
@@ -538,7 +620,7 @@ impl Editor {
                 if active {
                     ui.label("任务正在运行，可以查看；停止后才能编辑。");
                 }
-                let max_height = (ctx.screen_rect().height() - 330.0).clamp(100.0, 480.0);
+                let max_height = (ctx.screen_rect().height() - 365.0).clamp(70.0, 480.0);
                 let mut edit = None;
                 let mut operation = None;
                 egui::ScrollArea::vertical()
@@ -558,8 +640,9 @@ impl Editor {
                                     } else {
                                         Color32::from_rgb(248, 250, 252)
                                     })
-                                    .rounding(5.0)
-                                    .inner_margin(8.0)
+                                    .stroke(egui::Stroke::new(1.0,if self.selected==index{Color32::from_rgb(167,196,237)}else{Color32::from_rgb(226,232,241)}))
+                                    .rounding(8.0)
+                                    .inner_margin(10.0)
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.add_enabled(
@@ -571,15 +654,11 @@ impl Editor {
                                                     .monospace()
                                                     .color(Color32::from_rgb(91, 111, 137)),
                                             );
-                                            let response = ui.add(
-                                                egui::Label::new(format!(
-                                                    "{}   {}",
-                                                    action_name(&step.action),
-                                                    action_summary(&step.action)
-                                                ))
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                            );
+                                            let tint = match step.action {Action::KeySequence{..}|Action::Keys{..}=>Color32::from_rgb(64,106,178), Action::Mouse{..}|Action::Click{..}=>Color32::from_rgb(36,139,120), _=>Color32::from_rgb(133,91,181)};
+                                            let response = ui.vertical(|ui| {
+                                                ui.label(egui::RichText::new(action_name(&step.action)).strong().size(13.0).color(tint));
+                                                ui.add(egui::Label::new(egui::RichText::new(action_summary(&step.action)).size(12.0).color(Color32::from_rgb(104,116,135))).truncate().sense(egui::Sense::click()))
+                                            }).inner;
                                             if response.clicked() {
                                                 self.selected = index;
                                             }
@@ -716,14 +795,23 @@ impl Editor {
                 });
             });
         if !open || close {
+            if let Some(capture) = &self.key_capture {
+                capture.cancel_external(draft.task.id ^ 0x53484f5254435554);
+            }
             self.draft = None;
             self.choosing = false;
             self.close_step();
             return;
         }
         if save {
-            match validate_task(&draft.task) {
+            let mut candidate = book.clone();
+            candidate.tasks.retain(|t| Some(t.id) != draft.original);
+            candidate.tasks.push(draft.task.clone());
+            match shortcut::validate(&candidate).and_then(|_| validate_task(&draft.task)) {
                 Ok(()) => {
+                    if let Some(c) = &self.key_capture {
+                        c.cancel_external(draft.task.id ^ 0x53484f5254435554);
+                    }
                     self.task = Some(draft.task.id);
                     if let Some(id) = draft.original {
                         if let Some(task) = book.tasks.iter_mut().find(|t| t.id == id) {
@@ -780,7 +868,7 @@ impl Editor {
                         "粘贴图片，匹配后点击中心",
                         Action::ImageClick {
                             templates: vec![],
-                            threshold: 950,
+                            threshold: 900,
                             timeout_ms: 3000,
                             poll_ms: 150,
                             region: None,
@@ -974,9 +1062,13 @@ impl Editor {
                 });
                 ui.horizontal(|ui| {
                     ui.label("X");
-                    ui.add(egui::DragValue::new(x).range(0..=32767));
+                    crate::gui::normal_numeric_cursor(
+                        ui.add(egui::DragValue::new(x).range(0..=32767)),
+                    );
                     ui.label("Y");
-                    ui.add(egui::DragValue::new(y).range(0..=32767));
+                    crate::gui::normal_numeric_cursor(
+                        ui.add(egui::DragValue::new(y).range(0..=32767)),
+                    );
                 });
                 if ui.button("3 秒后获取鼠标坐标").clicked() {
                     let binding = binding.clone();
@@ -1075,19 +1167,24 @@ impl Editor {
                     self.thumbs.clear();
                 }
                 ui.small(
-                    "命中后移到图片中心，按设定时间等待再点击。最多 8 张图；重复目标会停止任务。",
+                    "命中后移到图片中心，按设定时间等待再点击。最多 8 张图；重复目标会跳过本轮。",
                 );
                 ui.horizontal(|ui| {
                     ui.label("相似阈值");
-                    ui.add(
-                        egui::DragValue::new(threshold)
-                            .range(500..=1000)
-                            .suffix(" /1000"),
+                    crate::gui::normal_numeric_cursor(
+                        ui.add(
+                            egui::DragValue::new(threshold)
+                                .range(500..=1000)
+                                .suffix(" /1000"),
+                        ),
                     );
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label("最多等待");
                     seconds(ui, timeout_ms, 0.0..=60.0);
+                    if *timeout_ms == 0 {
+                        ui.weak("0 = 只识别一帧");
+                    }
                     ui.label("重试间隔");
                     seconds(ui, poll_ms, 0.05..=5.0);
                 });
@@ -1113,7 +1210,9 @@ impl Editor {
                                 ("高", &mut r.height),
                             ] {
                                 ui.label(label);
-                                ui.add(egui::DragValue::new(value).range(0..=10000));
+                                crate::gui::normal_numeric_cursor(
+                                    ui.add(egui::DragValue::new(value).range(0..=10000)),
+                                );
                             }
                         });
                     }
@@ -1145,7 +1244,7 @@ impl Editor {
                             .iter()
                             .map(|p| vision::Template::new(&p.decode()?))
                             .collect::<Result<Vec<_>>>()?;
-                        let hit = locate(&frame, &prepared, threshold, region, &mut check)?;
+                        let hit = locate(&frame, &vision::Matcher::prepare(&prepared, threshold)?, region, &mut check)?;
                         crate::logging::log_event("workflow_image_verify", &format!(
                             "matched={} score={:?} center={:?} ambiguous={} frame={}x{} elapsed_ms={}",
                             hit.is_some(), hit.as_ref().map(|h| h.score), hit.as_ref().map(|h| h.center()),
@@ -1271,15 +1370,16 @@ impl Editor {
 }
 fn seconds(ui: &mut egui::Ui, value: &mut u32, range: std::ops::RangeInclusive<f64>) {
     let mut seconds = f64::from(*value) / 1000.0;
-    if ui
-        .add(
+    if crate::gui::normal_numeric_cursor(
+        ui.add(
             egui::DragValue::new(&mut seconds)
                 .speed(0.1)
                 .range(range)
                 .suffix(" 秒")
                 .max_decimals(3),
-        )
-        .changed()
+        ),
+    )
+    .changed()
     {
         *value = (seconds * 1000.0).round() as u32;
     }
@@ -1288,10 +1388,12 @@ fn seconds(ui: &mut egui::Ui, value: &mut u32, range: std::ops::RangeInclusive<f
 fn click_options(ui: &mut egui::Ui, options: &mut ClickOptions) {
     ui.horizontal(|ui| {
         ui.label("移动后等待");
-        ui.add(
-            egui::DragValue::new(&mut options.move_wait_ms)
-                .range(0..=5000)
-                .suffix(" 毫秒"),
+        crate::gui::normal_numeric_cursor(
+            ui.add(
+                egui::DragValue::new(&mut options.move_wait_ms)
+                    .range(0..=5000)
+                    .suffix(" 毫秒"),
+            ),
         );
     });
     ui.small("移到目标后等待，再点击坐标或图片中心；程序自动选择点击方式。");
@@ -1397,6 +1499,25 @@ fn validate_task(task: &Task) -> Result<()> {
 #[cfg(test)]
 mod key_recording_tests {
     use super::*;
+
+    #[test]
+    fn entering_step_editor_cancels_task_shortcut_even_with_draft_taken() {
+        let capture = WindowKeyCapture::default();
+        capture.arm_shortcut_for_test(555);
+        let mut editor = Editor::default();
+        editor.key_capture = Some(capture.clone());
+        assert!(editor.draft.is_none());
+        editor.open_step(
+            Step::new(Action::Mouse {
+                x: 0,
+                y: 0,
+                kind: MouseKind::Move,
+                click: Default::default(),
+            }),
+            None,
+        );
+        assert!(!capture.external_active(555));
+    }
 
     #[test]
     fn a_release_step_can_be_edited_before_its_task_has_a_prior_press() {

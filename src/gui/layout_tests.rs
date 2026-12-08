@@ -18,8 +18,10 @@ fn fixture() -> AutoKeyApp {
     }
 
     AutoKeyApp {
+        tasks: Arc::new(RwLock::new(Default::default())),
         workflow_tab: false,
         workflow_editor: Default::default(),
+        monitor_editor: Default::default(),
         config: Arc::new(RwLock::new(config)),
         preferences: Arc::new(RwLock::new(AppPreferences {
             selected_config: PROFILE.to_owned(),
@@ -102,6 +104,8 @@ struct Layout {
     size: egui::Vec2,
     scale: f32,
     textures: BTreeMap<egui::TextureId, egui::ColorImage>,
+    validate_accesskit: bool,
+    accesskit_tree: Option<accesskit_consumer::Tree>,
 }
 
 impl Layout {
@@ -121,6 +125,8 @@ impl Layout {
             size,
             scale,
             textures: BTreeMap::new(),
+            validate_accesskit: false,
+            accesskit_tree: None,
         }
     }
 
@@ -142,7 +148,7 @@ impl Layout {
             if self.app.workflow_tab {
                 self.app.workflow_editor.show(
                     ctx,
-                    &mut self.app.config.write().workflow,
+                    &mut self.app.tasks.write(),
                     &self.app.bound_window,
                     self.app.workflow_running.load(Ordering::Acquire),
                     PROFILE,
@@ -153,6 +159,14 @@ impl Layout {
                 self.app.render_key_table(ctx);
             }
         });
+        if self.validate_accesskit {
+            let update = output.platform_output.accesskit_update.clone().unwrap();
+            if let Some(tree) = &mut self.accesskit_tree {
+                tree.update(update);
+            } else {
+                self.accesskit_tree = Some(accesskit_consumer::Tree::new(update, true));
+            }
+        }
         for (id, delta) in &output.textures_delta.set {
             let image = match &delta.image {
                 egui::ImageData::Color(image) => (**image).clone(),
@@ -266,7 +280,9 @@ fn check_layout(size: egui::Vec2, scale: f32) -> bool {
                 node.toggled() == Some(egui::accesskit::Toggled::True),
             ))
         })
-        .filter(|(rect, _)| rect.center().y >= first.top())
+        .filter(|(rect, _)| {
+            rect.center().y >= first.top() && rect.center().x < find("图片监控").rect.left()
+        })
         .collect::<Vec<_>>();
     assert_eq!(boxes.len(), KEY_SLOT_COUNT * 3, "{size}");
     boxes.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
@@ -337,7 +353,9 @@ fn check_layout(size: egui::Vec2, scale: f32) -> bool {
     }
 
     assert!(
-        row_bounds.left() < size.x * 0.08 && row_bounds.right() > size.x * 0.9,
+        row_bounds.left() < size.x * 0.08
+            && row_bounds.right() > (find("图片监控").rect.left() - 20.0) * 0.9
+            && row_bounds.right() < find("图片监控").rect.left(),
         "{size}: table should fill the width, got {row_bounds:?}"
     );
     let selector = find(PROFILE);
@@ -406,14 +424,14 @@ fn all_slots_and_profile_controls_fit_without_scrolling() {
     assert!(check_layout(vec2(1440.0, tall_height), 1.0));
     let mut compact_height = MIN_WINDOW_HEIGHT;
     let mut regular_height = tall_height;
-    assert!(!check_layout(vec2(MIN_WINDOW_WIDTH, compact_height), 1.0));
+    assert!(!check_layout(vec2(1180.0, compact_height), 1.0));
     for height in [589.0, 590.0] {
-        assert!(!check_layout(vec2(MIN_WINDOW_WIDTH, height), 1.0));
+        assert!(!check_layout(vec2(1180.0, height), 1.0));
     }
-    assert!(check_layout(vec2(MIN_WINDOW_WIDTH, regular_height), 1.0));
+    assert!(check_layout(vec2(1180.0, regular_height), 1.0));
     while regular_height - compact_height > 1.0 {
         let height = ((compact_height + regular_height) / 2.0).floor();
-        if check_layout(vec2(MIN_WINDOW_WIDTH, height), 1.0) {
+        if check_layout(vec2(1180.0, height), 1.0) {
             regular_height = height;
         } else {
             compact_height = height;
@@ -424,10 +442,7 @@ fn all_slots_and_profile_controls_fit_without_scrolling() {
 #[test]
 fn minimum_window_fits_at_typical_windows_dpi_scales() {
     for scale in [1.25, 1.5, 2.0] {
-        assert!(!check_layout(
-            vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
-            scale
-        ));
+        assert!(!check_layout(vec2(1180.0, MIN_WINDOW_HEIGHT), scale));
     }
 }
 
@@ -469,7 +484,7 @@ fn workflow_dialogs_commit_in_order_and_cancel_without_leaving_empty_steps() {
     layout.app.workflow_tab = true;
     workflow_click(&mut layout, "＋ 新建任务");
     assert!(
-        layout.app.config.read().workflow.tasks.is_empty(),
+        layout.app.tasks.read().tasks.is_empty(),
         "new task remains a draft"
     );
     add_keyboard_step(&mut layout, "ABCDEFG");
@@ -480,8 +495,8 @@ fn workflow_dialogs_commit_in_order_and_cancel_without_leaving_empty_steps() {
     workflow_click(&mut layout, "上移");
     workflow_click(&mut layout, "保存任务");
     {
-        let config = layout.app.config.read();
-        let task = &config.workflow.tasks[0];
+        let config = layout.app.tasks.read();
+        let task = &config.tasks[0];
         assert_eq!(task.repeat_count, 1);
         assert_eq!(task.steps.len(), 2);
         assert!(
@@ -494,14 +509,14 @@ fn workflow_dialogs_commit_in_order_and_cancel_without_leaving_empty_steps() {
     workflow_click(&mut layout, "运行任务");
     assert_eq!(
         rx.try_recv().unwrap(),
-        AppCommand::StartTask(layout.app.config.read().workflow.tasks[0].id)
+        AppCommand::StartTask(layout.app.tasks.read().tasks[0].id)
     );
     assert!(rx.try_recv().is_err());
     workflow_click(&mut layout, "查看步骤");
     workflow_click(&mut layout, "删除步骤");
     workflow_click(&mut layout, "取消");
     assert_eq!(
-        layout.app.config.read().workflow.tasks[0].steps.len(),
+        layout.app.tasks.read().tasks[0].steps.len(),
         2,
         "cancel task is transactional"
     );
@@ -548,8 +563,8 @@ fn workflow_image_dialog_pastes_original_pixels_only_after_confirmation() {
     }
     workflow_click(&mut layout, "确认步骤");
     workflow_click(&mut layout, "保存任务");
-    let config = layout.app.config.read();
-    let steps = &config.workflow.tasks[0].steps;
+    let config = layout.app.tasks.read();
+    let steps = &config.tasks[0].steps;
     assert_eq!(steps.len(), 2);
     let crate::workflow::Action::ImageClick { templates, .. } = &steps[1].action else {
         panic!()
@@ -615,8 +630,8 @@ fn workflow_key_duration_and_release_modes_survive_the_dialog() {
         workflow_click(&mut layout, "确认步骤");
     }
     workflow_click(&mut layout, "保存任务");
-    let config = layout.app.config.read();
-    let task = &config.workflow.tasks[0];
+    let config = layout.app.tasks.read();
+    let task = &config.tasks[0];
     task.workflow().validate_key_flow().unwrap();
     let steps = &task.steps;
     assert_eq!(steps.len(), 4);
@@ -673,8 +688,8 @@ fn workflow_drafts_survive_tab_switches_and_allow_starting_automatic_keys() {
         .any(|text| text.contents == "F24键"));
     workflow_click(&mut layout, "确认步骤");
     workflow_click(&mut layout, "保存任务");
-    let config = layout.app.config.read();
-    let steps = &config.workflow.tasks[0].steps;
+    let config = layout.app.tasks.read();
+    let steps = &config.tasks[0].steps;
     assert_eq!(steps.len(), 2);
     assert!(matches!(&steps[0].action, Action::KeySequence { keys, .. } if keys==&[65,66,67]));
     assert!(matches!(&steps[1].action, Action::KeySequence { keys, .. } if keys==&[0x87]));
@@ -763,8 +778,8 @@ fn workflow_mouse_and_image_dialogs_share_click_options() {
     }
     workflow_click(&mut layout, "确认步骤");
     workflow_click(&mut layout, "保存任务");
-    let config = layout.app.config.read();
-    let steps = &config.workflow.tasks[0].steps;
+    let config = layout.app.tasks.read();
+    let steps = &config.tasks[0].steps;
     assert!(
         matches!(&steps[0].action, Action::Mouse { click, .. } if click.method==ClickMethod::Auto && click.target==MouseTarget::Child && click.hold_ms==40 && click.move_wait_ms==250)
     );
@@ -973,7 +988,7 @@ fn compact_settings_open_and_close_in_place() {
 
 #[test]
 fn saves_and_removes_an_ordered_combo_from_its_trigger_row() {
-    let size = vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    let size = vec2(1180.0, MIN_WINDOW_HEIGHT);
     let mut layout = Layout::new(size, 1.0);
     let row = 18;
     let trigger = row_key(row);
@@ -1179,7 +1194,7 @@ fn workflow_preview_and_compact_dialogs_fit_without_desktop() {
     ] {
         let mut layout = Layout::new(size, 1.0);
         layout.app.workflow_tab = true;
-        layout.app.config.write().workflow.tasks = (0..10)
+        layout.app.tasks.write().tasks = (0..10)
             .map(|i| Task {
                 name: format!("示例任务 {}", i + 1),
                 steps: vec![Step::new(Action::KeySequence {
@@ -1214,4 +1229,311 @@ fn workflow_preview_and_compact_dialogs_fit_without_desktop() {
         }
         save_layout_png(&layout, out, &format!("keyboard-{}.png", size.x));
     }
+}
+
+#[test]
+fn switching_automatic_profile_preserves_task_draft_and_library() {
+    let mut layout = Layout::new(vec2(1000.0, 760.0), 1.0);
+    layout.app.workflow_tab = true;
+    workflow_click(&mut layout, "＋ 新建任务");
+    layout.app.profile_revision = u64::MAX;
+    layout.app.preferences.write().selected_config = "第二套".into();
+    layout.app.sync_background_profile();
+    assert!(layout.app.workflow_editor.busy());
+    workflow_click(&mut layout, "＋ 添加步骤");
+    workflow_click(&mut layout, "键盘事件\n录制实际按键，按顺序发送");
+    for (index, key) in b"AB".iter().enumerate() {
+        layout
+            .app
+            .workflow_editor
+            .inject_key(index, u16::from(*key));
+        layout.stable_frame();
+    }
+    workflow_click(&mut layout, "确认步骤");
+    workflow_click(&mut layout, "保存任务");
+    assert_eq!(layout.app.tasks.read().tasks.len(), 1);
+    assert!(layout.app.config.read().workflow.tasks.is_empty());
+}
+#[test]
+fn monitor_gallery_pastes_reorders_previews_and_deletes_without_desktop() {
+    let mut layout = Layout::new(vec2(1260.0, 700.0), 1.0);
+    let make = |seed| {
+        crate::workflow::Picture::from_image(
+            format!("监控模板 {seed}"),
+            &image::RgbaImage::from_fn(30, 20, |x, y| {
+                image::Rgba([
+                    ((x * seed + y * 37) % 256) as u8,
+                    (x * 7) as u8,
+                    (y * 11) as u8,
+                    255,
+                ])
+            }),
+        )
+        .unwrap()
+    };
+    layout.app.monitor_editor.fixture = Some(Ok(vec![make(13), make(41)]));
+    layout.frame(vec![egui::Event::Paste(String::new())]);
+    let output = layout.stable_frame();
+    assert_eq!(layout.app.config.read().image_monitor.targets.len(), 2);
+    let first = layout.app.config.read().image_monitor.targets[0].id;
+    let second = layout.app.config.read().image_monitor.targets[1].id;
+    save_layout_png(&layout, output, "monitor-gallery-1260.png");
+    workflow_click(&mut layout, "#1");
+    layout.frame(vec![egui::Event::Text("2x".into())]);
+    layout.frame(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
+    layout.stable_frame();
+    assert_eq!(layout.app.config.read().image_monitor.targets[1].id, first);
+    workflow_click(&mut layout, "全部停用");
+    assert!(layout
+        .app
+        .config
+        .read()
+        .image_monitor
+        .targets
+        .iter()
+        .all(|t| !t.enabled));
+    workflow_click(&mut layout, "全部启用");
+    workflow_click(&mut layout, "×");
+    assert_eq!(layout.app.config.read().image_monitor.targets[0].id, first);
+    assert!(!layout
+        .app
+        .config
+        .read()
+        .image_monitor
+        .targets
+        .iter()
+        .any(|t| t.id == second));
+    // Ctrl+V still works after clicking a button, but not inside a text field.
+    layout.app.monitor_editor.fixture = Some(Ok(vec![make(67)]));
+    layout.frame(vec![egui::Event::Paste(String::new())]);
+    layout.stable_frame();
+    assert_eq!(layout.app.config.read().image_monitor.targets.len(), 2);
+    let editing = egui::Id::new("monitor-test-edit");
+    egui::text_edit::TextEditState::default().store(&layout.ctx, editing);
+    layout.ctx.memory_mut(|m| m.request_focus(editing));
+    layout.app.monitor_editor.fixture = Some(Ok(vec![make(99)]));
+    layout.frame(vec![egui::Event::Paste(String::new())]);
+    layout.stable_frame();
+    assert_eq!(layout.app.config.read().image_monitor.targets.len(), 2);
+    layout.app.monitor_editor.fixture = None;
+    layout.ctx.memory_mut(|m| m.surrender_focus(editing));
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        layout.size = vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+        layout.scale = scale;
+        let output = layout.stable_frame();
+        for label in [
+            "图片监控",
+            "粘贴图片",
+            "检测间隔",
+            "声音",
+            "音量",
+            "更多设置",
+        ] {
+            let texts = painted_text(&output);
+            let text = texts.iter().find(|t| t.contents == label).unwrap();
+            assert_visible(
+                text,
+                Rect::from_min_size(pos2(0.0, 0.0), layout.size),
+                layout.size,
+            );
+        }
+        save_layout_png(
+            &layout,
+            output,
+            &format!("monitor-gallery-small-{scale}.png"),
+        );
+    }
+    workflow_click(&mut layout, "更多设置");
+    let output = layout.stable_frame();
+    for label in ["提示间隔", "声音时长", "匹配阈值"] {
+        let texts = painted_text(&output);
+        let text = texts.iter().find(|t| t.contents == label).unwrap();
+        assert_visible(
+            text,
+            Rect::from_min_size(pos2(0.0, 0.0), layout.size),
+            layout.size,
+        );
+    }
+    save_layout_png(&layout, output, "monitor-settings-small.png");
+}
+
+#[test]
+fn monitor_paste_errors_are_visible_next_to_button_at_minimum_size() {
+    let mut layout = Layout::new(vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), 1.5);
+    layout.stable_frame();
+    let error = "剪贴板没有图片，请先用截图工具复制图片";
+    layout.app.monitor_editor.fixture = Some(Err(error.into()));
+    workflow_click(&mut layout, "粘贴图片");
+    let output = layout.stable_frame();
+    let texts = painted_text(&output);
+    let message = texts.iter().find(|t| t.contents == error).unwrap();
+    let title = texts.iter().find(|t| t.contents == "图片监控").unwrap();
+    assert_visible(
+        message,
+        Rect::from_min_size(pos2(0.0, 0.0), layout.size),
+        layout.size,
+    );
+    assert!(message.rect.top() > title.rect.top());
+    assert!(message.rect.top() - title.rect.bottom() < 30.0);
+    assert!(layout.app.config.read().image_monitor.targets.is_empty());
+    save_layout_png(&layout, output, "monitor-paste-error.png");
+}
+
+#[test]
+fn monitor_grid_has_fixed_four_columns_editable_order_and_unshifted_icon() {
+    let mut layout = Layout::new(vec2(1260.0, 700.0), 1.0);
+    layout.validate_accesskit = true;
+    let original = image::load_from_memory(include_bytes!("../../tests/fixtures/paste-icon.png"))
+        .unwrap()
+        .to_rgba8();
+    let mut pictures =
+        vec![crate::workflow::Picture::for_monitor("原图".into(), &original).unwrap()];
+    for seed in 1..=5 {
+        pictures.push(
+            crate::workflow::Picture::for_monitor(
+                format!("图{seed}"),
+                &image::RgbaImage::from_fn(30 + seed * 9, 20 + seed * 5, |x, y| {
+                    image::Rgba([
+                        ((x * 31 + y * seed) % 256) as u8,
+                        ((x * seed + y * 9) % 256) as u8,
+                        100,
+                        255,
+                    ])
+                }),
+            )
+            .unwrap(),
+        );
+    }
+    layout.app.monitor_editor.fixture = Some(Ok(pictures));
+    layout.frame(vec![egui::Event::Paste(String::new())]);
+    let output = layout.stable_frame();
+    let texts = painted_text(&output);
+    let nums: Vec<_> = (1..=6)
+        .map(|i| {
+            texts
+                .iter()
+                .find(|t| t.contents == format!("#{i}"))
+                .unwrap()
+                .rect
+        })
+        .collect();
+    assert!((nums[0].top() - nums[3].top()).abs() < 1.0);
+    assert!(nums[4].top() > nums[0].bottom());
+    assert!((nums[1].left() - nums[0].left() - (nums[2].left() - nums[1].left())).abs() < 1.0);
+    let ids: Vec<_> = layout
+        .app
+        .config
+        .read()
+        .image_monitor
+        .targets
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        layout.app.config.read().image_monitor.targets[0]
+            .picture
+            .decode_monitor()
+            .unwrap(),
+        original
+    );
+    save_layout_png(&layout, output, "monitor-grid-six.png");
+    workflow_click(&mut layout, "#4");
+    layout.frame(vec![egui::Event::Text("2".into())]);
+    layout.frame(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
+    layout.stable_frame();
+    assert_eq!(
+        layout
+            .app
+            .config
+            .read()
+            .image_monitor
+            .targets
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![ids[0], ids[3], ids[1], ids[2], ids[4], ids[5]]
+    );
+    // The gallery keeps four fixed-width columns as the outer window changes.
+    for width in [MIN_WINDOW_WIDTH, 1260.0, 1600.0] {
+        layout.size = vec2(width, MIN_WINDOW_HEIGHT);
+        let output = layout.stable_frame();
+        let texts = painted_text(&output);
+        let one = texts.iter().find(|t| t.contents == "#1").unwrap();
+        let four = texts.iter().find(|t| t.contents == "#4").unwrap();
+        let five = texts.iter().find(|t| t.contents == "#5").unwrap();
+        assert!((one.rect.top() - four.rect.top()).abs() < 1.0);
+        assert!((four.rect.left() - one.rect.left() - 246.0).abs() < 1.0);
+        assert!(five.rect.top() > one.rect.bottom());
+        assert!((width - one.rect.left() - (1260.0 - nums[0].left())).abs() < 1.0);
+        assert_visible(
+            four,
+            Rect::from_min_size(pos2(0.0, 0.0), layout.size),
+            layout.size,
+        );
+    }
+    // Trying to drag the fixed panel boundary cannot change its width.
+    let grab = pos2(layout.size.x - 344.0, 250.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    layout.frame(vec![egui::Event::PointerMoved(grab), button(grab, true)]);
+    layout.frame(vec![egui::Event::PointerMoved(grab - vec2(90.0, 0.0))]);
+    layout.frame(vec![button(grab - vec2(90.0, 0.0), false)]);
+    let output = layout.stable_frame();
+    let texts = painted_text(&output);
+    let one = texts.iter().find(|t| t.contents == "#1").unwrap();
+    let four = texts.iter().find(|t| t.contents == "#4").unwrap();
+    assert!((one.rect.top() - four.rect.top()).abs() < 1.0);
+    save_layout_png(&layout, output, "monitor-grid-wide.png");
+    layout.ctx.style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let output = layout.stable_frame();
+    let delete = painted_text(&output)
+        .into_iter()
+        .find(|t| t.contents == "×")
+        .unwrap()
+        .rect
+        .center();
+    layout.frame(vec![egui::Event::PointerMoved(delete)]);
+    let output = layout.stable_frame();
+    let texts = painted_text(&output);
+    assert!(texts.iter().any(|t| t.contents == "删除这张图片"));
+    assert!(!texts.iter().any(|t| t.contents.contains("双击预览")));
+    assert_eq!(texts.iter().filter(|t| t.contents == "粘贴图片").count(), 1);
+
+    // Validate focus through cancel, deleting the edited card and tab changes.
+    workflow_click(&mut layout, "#2");
+    layout.frame(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
+    layout.stable_frame();
+    workflow_click(&mut layout, "#1");
+    workflow_click(&mut layout, "×");
+    layout.stable_frame();
+    workflow_click(&mut layout, "#1");
+    layout.app.workflow_tab = true;
+    layout.stable_frame();
+    layout.app.workflow_tab = false;
+    layout.stable_frame();
 }

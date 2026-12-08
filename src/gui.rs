@@ -31,6 +31,24 @@ use winit::platform::windows::EventLoopBuilderExtWindows;
 #[cfg(test)]
 mod layout_tests;
 
+/// Keep numeric fields on the normal pointer, including while dragging outside
+/// their bounds. Text editing retains its I-beam; window resize cursors are untouched.
+pub(crate) fn normal_numeric_cursor(response: egui::Response) -> egui::Response {
+    if response.hovered() || response.dragged() {
+        response.ctx.output_mut(|output| {
+            if matches!(
+                output.cursor_icon,
+                egui::CursorIcon::ResizeEast
+                    | egui::CursorIcon::ResizeHorizontal
+                    | egui::CursorIcon::ResizeWest
+            ) {
+                output.cursor_icon = egui::CursorIcon::Default;
+            }
+        });
+    }
+    response
+}
+
 const AUTOSAVE_INTERVAL: Duration = Duration::from_millis(750);
 const TASKBAR_ICON_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const TRAY_ICON_SYNC_INTERVAL: Duration = Duration::from_secs(2);
@@ -644,6 +662,7 @@ impl TrayExitWatcher {
         exit_requested: Arc<AtomicBool>,
         tray_window: Option<isize>,
         autostart_menu: Option<(isize, u32)>,
+        overlay_menu: Option<(isize, u32)>,
         is_running: Arc<AtomicBool>,
         workflow_running: Arc<AtomicBool>,
         active_profile: Arc<RwLock<Option<String>>>,
@@ -665,6 +684,7 @@ impl TrayExitWatcher {
                 let mut tray_icon_sync = tray_window.map(TrayIconStateSync::new);
                 let mut last_repeat_enabled = crate::resident::master_enabled();
                 let mut last_autostart_state = None;
+                let mut last_overlay_state = None;
                 let mut autostart_job: Option<JoinHandle<()>> = None;
                 while !worker_stop.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(50));
@@ -706,6 +726,15 @@ impl TrayExitWatcher {
                         sync.refresh(icon_status, &name);
                     }
 
+                    if let Some((menu, command)) = overlay_menu {
+                        let shown = crate::overlay::visible();
+                        if last_overlay_state != Some(shown)
+                            && crate::tray::sync_overlay_check((menu, command), shown)
+                        {
+                            last_overlay_state = Some(shown);
+                        }
+                    }
+
                     // Poll tray icon events (double-click to show)
                     while let Ok(event) = TrayIconEvent::receiver().try_recv() {
                         if matches!(
@@ -736,6 +765,9 @@ impl TrayExitWatcher {
                             }
                         } else if id_str == "show" {
                             show_main_window(&egui_ctx);
+                        } else if id_str == "overlay" {
+                            last_overlay_state = None;
+                            crate::overlay::toggle();
                         } else if id_str == "autostart" && autostart_job.is_none() {
                             last_autostart_state = None;
                             let status = status.clone();
@@ -792,8 +824,10 @@ impl Drop for TrayExitWatcher {
 }
 
 pub struct AutoKeyApp {
+    tasks: Arc<RwLock<crate::workflow::TaskBook>>,
     workflow_tab: bool,
     workflow_editor: crate::workflow::ui::Editor,
+    monitor_editor: crate::monitor::ui::Editor,
     config: Arc<RwLock<Config>>,
     preferences: Arc<RwLock<AppPreferences>>,
     command_tx: Sender<AppCommand>,
@@ -844,6 +878,7 @@ impl Drop for AutoKeyApp {
 impl AutoKeyApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        tasks: Arc<RwLock<crate::workflow::TaskBook>>,
         config: Arc<RwLock<Config>>,
         preferences: Arc<RwLock<AppPreferences>>,
         command_tx: Sender<AppCommand>,
@@ -887,6 +922,7 @@ impl AutoKeyApp {
             exit_requested.clone(),
             tray_window,
             tray.as_ref().map(TrayController::autostart_menu),
+            tray.as_ref().map(TrayController::overlay_menu),
             is_running.clone(),
             workflow_running.clone(),
             active_profile.clone(),
@@ -902,8 +938,10 @@ impl AutoKeyApp {
             .then(|| Instant::now() + Duration::from_millis(750));
         Self {
             config,
+            tasks,
             workflow_tab: false,
             workflow_editor: Default::default(),
+            monitor_editor: Default::default(),
             preferences,
             command_tx,
             is_running,
@@ -946,7 +984,7 @@ impl AutoKeyApp {
             self.profile_revision = revision;
             self.profile_name_edit = self.preferences.read().selected_config.clone();
             self.combo_edit = None;
-            self.workflow_editor.reset();
+            // Task drafts are independent of the automatic-key profile.
             self.cancel_capture();
         }
     }
@@ -1020,7 +1058,7 @@ impl AutoKeyApp {
                     );
                     for (tab, label, running, shortcut) in [
                         (false, "自动按键", self.is_running.load(Ordering::Acquire), "左 Alt"),
-                        (true, "任务编排", self.workflow_running.load(Ordering::Acquire), "Ctrl+Shift+X"),
+                        (true, "任务编排", self.workflow_running.load(Ordering::Acquire), "独立任务快捷键"),
                     ] {
                         let selected = self.workflow_tab == tab;
                         let button = egui::Button::new(egui::RichText::new(label).color(TEXT_PRIMARY))
@@ -1046,7 +1084,7 @@ impl AutoKeyApp {
                             })
                             .inner
                             .on_hover_text(
-                                "仅启停当前模块。自动按键：左 Alt；任务编排：Ctrl+Shift+X。两个模块可同时运行。",
+                                "仅启停当前模块。自动按键：左 Alt；任务编排：各任务独立快捷键。两个模块可同时运行。",
                             )
                             .clicked()
                         {
@@ -1064,6 +1102,18 @@ impl AutoKeyApp {
     }
 
     fn settings_strip(&mut self, ui: &mut egui::Ui, short: bool) {
+        if self.workflow_tab {
+            settings_trigger(ui, SettingsPane::Target);
+            ui.label(
+                egui::RichText::new("独立任务库")
+                    .size(12.0)
+                    .color(TEXT_SECONDARY),
+            );
+            if ui.button("悬浮状态").clicked() {
+                crate::overlay::toggle();
+            }
+            return;
+        }
         settings_trigger(ui, SettingsPane::Run);
         if !short {
             ui.label(
@@ -1112,7 +1162,7 @@ impl AutoKeyApp {
 
     fn render_settings(&mut self, ctx: &egui::Context) {
         let height = ctx.screen_rect().height();
-        if height >= 840.0 {
+        if height >= 840.0 && !self.workflow_tab {
             egui::TopBottomPanel::top("full_settings")
                 .frame(
                     egui::Frame::none()
@@ -1213,10 +1263,12 @@ impl AutoKeyApp {
             .on_hover_text("开启后每个自动按键独立循环，关闭后按顺序逐键执行");
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("最大循环次数:").color(TEXT_SECONDARY));
-            ui.add(
-                egui::DragValue::new(&mut config.max_loops)
-                    .range(-1..=1_000_000)
-                    .speed(1),
+            crate::gui::normal_numeric_cursor(
+                ui.add(
+                    egui::DragValue::new(&mut config.max_loops)
+                        .range(-1..=1_000_000)
+                        .speed(1),
+                ),
             );
             ui.label(
                 egui::RichText::new("−1 为无限")
@@ -1226,23 +1278,26 @@ impl AutoKeyApp {
         });
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("全局随机延迟:").color(TEXT_SECONDARY));
-            ui.add(
-                egui::DragValue::new(&mut config.global_random_delay)
-                    .range(0..=5000)
-                    .speed(10),
+            crate::gui::normal_numeric_cursor(
+                ui.add(
+                    egui::DragValue::new(&mut config.global_random_delay)
+                        .range(0..=5000)
+                        .speed(10),
+                ),
             );
             ui.label(egui::RichText::new("ms").size(11.0).color(TEXT_MUTED));
         });
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("连发间隔:").color(TEXT_SECONDARY));
-            if ui
-                .add(
+            if crate::gui::normal_numeric_cursor(
+                ui.add(
                     egui::DragValue::new(&mut config.rapid_interval_ms)
                         .range(MIN_DELAY_MS..=MAX_DELAY_MS)
                         .speed(1),
-                )
-                .on_hover_text("手动长按和自动长按时，重复发送按键或组合的间隔")
-                .changed()
+                ),
+            )
+            .on_hover_text("手动长按和自动长按时，重复发送按键或组合的间隔")
+            .changed()
             {
                 crate::resident::settings_changed();
             }
@@ -1503,7 +1558,7 @@ impl AutoKeyApp {
                                     ui.label(combo_key_token(vk));
                                     ui.push_id(vk, |ui| {
                                         let interval = edit.min_intervals_ms.entry(vk).or_default();
-                                        ui.add(
+                                        crate::gui::normal_numeric_cursor(ui.add(
                                             egui::DragValue::from_get_set(|seconds| {
                                                 if let Some(seconds) = seconds {
                                                     *interval = (seconds * 1000.0).round() as u32;
@@ -1518,7 +1573,7 @@ impl AutoKeyApp {
                                                     .trim_end_matches('.')
                                                     .to_owned()
                                             }),
-                                        );
+                                        ));
                                     });
                                     ui.end_row();
                                 }
@@ -1563,6 +1618,12 @@ impl AutoKeyApp {
     }
 
     fn render_key_table(&mut self, ctx: &egui::Context) {
+        self.monitor_editor.show(
+            ctx,
+            &self.config,
+            &self.preferences.read().selected_config,
+            self.key_capture.active_slot().is_some() || self.combo_edit.is_some(),
+        );
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -1575,7 +1636,8 @@ impl AutoKeyApp {
                 } else {
                     4.0
                 });
-                ui.scope(|ui| {
+                egui::ScrollArea::horizontal().id_salt("automatic_table_horizontal").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_min_width(850.0);
                     let (enabled_count, rapid_count) = {
                         let config = self.config.read();
                         (
@@ -1783,21 +1845,21 @@ impl AutoKeyApp {
                                 }
 
                                 let mut base_delay = key.base_delay;
-                                ui.add_sized(
+                                crate::gui::normal_numeric_cursor(ui.add_sized(
                                     [widths[3], row_height],
                                     egui::DragValue::new(&mut base_delay)
                                         .range(MIN_DELAY_MS..=MAX_DELAY_MS)
                                         .speed(10),
-                                )
+                                ))
                                 .on_hover_text("本行自动调度的基础周期，组合按整轮计算。拖动调整，点击可输入毫秒数。");
 
                                 let mut random_range = key.random_range;
-                                ui.add_sized(
+                                crate::gui::normal_numeric_cursor(ui.add_sized(
                                     [widths[4], row_height],
                                     egui::DragValue::new(&mut random_range)
                                         .range(0..=MAX_DELAY_MS)
                                         .speed(10),
-                                )
+                                ))
                                 .on_hover_text("本行自动周期的随机范围，会与全局随机延迟相加。拖动调整，点击可输入毫秒数。");
 
                                 let has_combo = !key.combo_prefix.is_empty();
@@ -2066,15 +2128,17 @@ impl eframe::App for AutoKeyApp {
         if self.close_save.is_none() {
             self.render_settings(ctx);
             if self.workflow_tab {
+                crate::monitor::ui::suspend_paste();
                 self.workflow_editor.show(
                     ctx,
-                    &mut self.config.write().workflow,
+                    &mut self.tasks.write(),
                     &self.bound_window,
                     self.workflow_running.load(Ordering::Acquire),
-                    &self.preferences.read().selected_config,
+                    "",
                     &self.command_tx,
                     &self.key_capture,
                 );
+                crate::workflow::shortcut::publish(&self.tasks.read());
             } else {
                 self.render_key_table(ctx);
             }
@@ -2095,6 +2159,7 @@ impl eframe::App for AutoKeyApp {
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_gui(
+    tasks: Arc<RwLock<crate::workflow::TaskBook>>,
     config: Arc<RwLock<Config>>,
     preferences: Arc<RwLock<AppPreferences>>,
     command_tx: Sender<AppCommand>,
@@ -2156,6 +2221,7 @@ pub fn run_gui(
                 // Winit supplies a live Win32 MSG before translating or dispatching it.
                 let message = unsafe { &*message.cast::<MSG>() };
                 crate::workflow::ui::native_message(message);
+                crate::monitor::ui::native_message(message);
                 releases.message(message);
                 window_messages.handle_message(message)
             });
@@ -2179,6 +2245,7 @@ pub fn run_gui(
             setup_visuals(&cc.egui_ctx);
             install_chinese_font_fallback(&cc.egui_ctx);
             let app = AutoKeyApp::new(
+                tasks,
                 config,
                 preferences,
                 command_tx,

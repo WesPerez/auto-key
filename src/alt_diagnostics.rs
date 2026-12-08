@@ -5,6 +5,7 @@ use std::thread::{self, JoinHandle};
 enum Event {
     Hook(&'static str),
     Engine(&'static str, &'static str),
+    TaskShortcut(u64, crate::workflow::shortcut::Shortcut, &'static str, u64),
     Finish,
 }
 
@@ -26,6 +27,13 @@ impl Session {
                         Event::Engine(source, result) => logging::log_event(
                             "run_command",
                             &format!("source={source} result={result}"),
+                        ),
+                        Event::TaskShortcut(task, shortcut, result, wait_ms) => logging::log_event(
+                            "task_shortcut",
+                            &format!(
+                                "task_id={task} shortcut={} event={result} wait_ms={wait_ms}",
+                                shortcut.label()
+                            ),
                         ),
                         Event::Finish => break,
                     }
@@ -67,5 +75,16 @@ pub fn record(label: &'static str) {
 pub fn engine(source: &'static str, result: &'static str) {
     if let Some(tx) = EVENTS.get() {
         let _ = tx.try_send(Event::Engine(source, result));
+    }
+}
+
+pub fn task_shortcut(
+    task: u64,
+    shortcut: crate::workflow::shortcut::Shortcut,
+    result: &'static str,
+    wait_ms: u64,
+) {
+    if let Some(tx) = EVENTS.get() {
+        let _ = tx.try_send(Event::TaskShortcut(task, shortcut, result, wait_ms));
     }
 }

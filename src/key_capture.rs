@@ -28,6 +28,8 @@ struct Recording {
     slot: Option<usize>,
     result: Option<(usize, u16)>,
     external: Option<u64>,
+    shortcut: bool,
+    modifiers: u32,
     external_result: Option<(u64, u16)>,
     swallow_until_up: Option<u16>,
 }
@@ -55,7 +57,7 @@ impl Recording {
             self.external = None;
             return false;
         }
-        if is_modifier(key) && self.external.is_none()
+        if is_modifier(key) && (self.external.is_none() || self.shortcut)
             || !(1..=254).contains(&key)
             || matches!(key, PROCESS_KEY | PACKET_KEY)
         {
@@ -141,13 +143,33 @@ impl WindowKeyCapture {
         state.recording.slot = None;
         state.recording.result = None;
         state.recording.external = Some(tag);
+        state.recording.shortcut = false;
         state.recording.external_result = None;
         ARMED_WINDOW.store(state.hwnd, Ordering::Release);
         true
     }
 
+    pub fn arm_shortcut(&self, tag: u64) -> bool {
+        if !self.arm_external(tag) {
+            return false;
+        }
+        self.0.borrow_mut().recording.shortcut = true;
+        true
+    }
+    pub fn take_shortcut(&self, tag: u64) -> Option<crate::workflow::shortcut::Shortcut> {
+        let modifiers = self.0.borrow().recording.modifiers;
+        self.take_external(tag)
+            .map(|key| crate::workflow::shortcut::Shortcut { key, modifiers })
+    }
+
     pub fn external_active(&self, tag: u64) -> bool {
         self.0.borrow().recording.external == Some(tag)
+    }
+    #[cfg(test)]
+    pub(crate) fn arm_shortcut_for_test(&self, tag: u64) {
+        let mut state = self.0.borrow_mut();
+        state.recording.external = Some(tag);
+        state.recording.shortcut = true;
     }
 
     pub fn take_external(&self, tag: u64) -> Option<u16> {
@@ -302,6 +324,15 @@ impl WindowKeyCapture {
                 let system_shortcut = down
                     && !is_modifier(key)
                     && (alt_shortcut || win || key == ESCAPE && key_down(0x11));
+                if state.recording.shortcut && down && !is_modifier(key) {
+                    state.recording.modifiers = if from_shortcut {
+                        ((msg.lParam.0 >> 24) & 7) as u32
+                    } else {
+                        u32::from(alt || key_down(0x12))
+                            | (u32::from(key_down(0x11)) << 1)
+                            | (u32::from(key_down(0x10)) << 2)
+                    };
+                }
                 let handled = state.recording.handle_key(
                     key,
                     down,
@@ -343,6 +374,50 @@ mod tests {
     use crate::config::{KeyConfig, KEY_SLOT_COUNT};
     use parking_lot::RwLock;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
+
+    #[test]
+    fn shortcut_capture_waits_for_terminal_key_and_preserves_modifiers() {
+        let capture = WindowKeyCapture::default();
+        let editor = 818;
+        capture.attach(editor, egui::Context::default());
+        assert!(capture.arm_external_in_window(12, editor));
+        capture.0.borrow_mut().recording.shortcut = true;
+        let msg = |key, message, flags| MSG {
+            hwnd: HWND(editor as *mut _),
+            message,
+            wParam: WPARAM(key),
+            lParam: LPARAM(flags),
+            ..Default::default()
+        };
+        assert!(!capture.handle_message_with(
+            &msg(0x11, WM_KEYDOWN, 0),
+            || editor,
+            |k| k == 0x11,
+            |_| 0
+        ));
+        assert!(capture.external_active(12));
+        assert!(capture.handle_message_with(
+            &msg(0x58, WM_KEYDOWN, PREVIOUS_KEY_STATE),
+            || editor,
+            |k| k == 0x11 || k == 0x10,
+            |_| 0
+        ));
+        assert!(capture.take_shortcut(12).is_none());
+        assert!(capture.handle_message_with(
+            &msg(0x58, RECORD_SHORTCUT_KEY_MESSAGE, 6 << 24),
+            || editor,
+            |_| false,
+            |_| 0
+        ));
+        assert_eq!(
+            capture.take_shortcut(12),
+            Some(crate::workflow::shortcut::Shortcut {
+                key: 0x58,
+                modifiers: 6
+            })
+        );
+        capture.cancel();
+    }
 
     #[test]
     fn external_capture_is_tagged_and_never_changes_the_original_key_slots() {

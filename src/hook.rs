@@ -26,12 +26,18 @@ const VK_LEFT_CTRL: u16 = 0xA2;
 const VK_RIGHT_CTRL: u16 = 0xA3;
 const VK_SPACE: u16 = 0x20;
 const VK_Z: u16 = 0x5A;
-const VK_X: u16 = 0x58;
 
 static KEYBOARD_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static MOUSE_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static INPUT_THREAD: AtomicU32 = AtomicU32::new(0);
 const RECOVER_RAW_UP: u32 = WM_APP + 73;
+const REFRESH_TASK_KEYS: u32 = WM_APP + 74;
+pub(crate) fn refresh_task_keys() {
+    let thread = INPUT_THREAD.load(Ordering::Acquire);
+    if thread != 0 {
+        let _ = unsafe { PostThreadMessageW(thread, REFRESH_TASK_KEYS, WPARAM(0), LPARAM(0)) };
+    }
+}
 
 pub(crate) fn raw_release(vk: u16, time: u32) {
     let thread = INPUT_THREAD.load(Ordering::Acquire);
@@ -54,7 +60,6 @@ enum ChordAction {
     NextProfile = 1,
     ToggleRepeat,
     BindWindow,
-    ToggleWorkflow,
 }
 
 struct Chord {
@@ -64,7 +69,7 @@ struct Chord {
     name: &'static str,
 }
 
-const CHORDS: [Chord; 4] = [
+const CHORDS: [Chord; 3] = [
     Chord {
         action: ChordAction::NextProfile,
         key: VK_Z,
@@ -82,12 +87,6 @@ const CHORDS: [Chord; 4] = [
         key: VK_SPACE,
         modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
         name: "Ctrl+Alt+Space",
-    },
-    Chord {
-        action: ChordAction::ToggleWorkflow,
-        key: VK_X,
-        modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
-        name: "Ctrl+Shift+X",
     },
 ];
 
@@ -122,7 +121,8 @@ enum HookAction {
     NextProfile,
     Toggle,
     ToggleRepeat,
-    ToggleWorkflow,
+    StartTask(u64, u64),
+    StopTask(u64),
 }
 
 impl HookAction {
@@ -143,7 +143,8 @@ impl HookAction {
                 crate::alt_diagnostics::record("release=accepted");
                 AppCommand::ToggleRunning
             }
-            Self::ToggleWorkflow => AppCommand::ToggleWorkflow,
+            Self::StartTask(id, epoch) => AppCommand::StartTaskShortcut(id, epoch),
+            Self::StopTask(id) => AppCommand::StopTask(id),
             Self::Bind(candidate) if bind(candidate) => AppCommand::BindingChanged,
             Self::Bind(_) => return,
             Self::ToggleRepeat => {
@@ -156,7 +157,9 @@ impl HookAction {
         if commands.send(command).is_err()
             && matches!(
                 command,
-                AppCommand::ToggleRunning | AppCommand::ToggleWorkflow
+                AppCommand::ToggleRunning
+                    | AppCommand::StartTaskShortcut(..)
+                    | AppCommand::StopTask(_)
             )
         {
             crate::alt_diagnostics::record("engine=unavailable");
@@ -389,6 +392,10 @@ impl GlobalHooks {
                 let mut message = MSG::default();
                 let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
                 INPUT_THREAD.store(thread_id, Ordering::Release);
+                let mut task_keys = crate::workflow::shortcut::Registry::default();
+                task_keys.refresh();
+                let mut task_release = crate::workflow::shortcut::ReleaseGate::default();
+                let mut task_release_timer = 0usize;
                 let mut installed = install_hooks();
                 if installed.keyboard.is_none()
                     && installed.mouse.is_none()
@@ -417,7 +424,106 @@ impl GlobalHooks {
                             installed = install_hooks();
                             continue;
                         }
-                        if message.message == RECOVER_RAW_UP {
+                        if message.message == REFRESH_TASK_KEYS {
+                            let retired = task_keys.refresh();
+                            task_release.retire(&retired);
+                        } else if message.message == WM_TIMER
+                            && task_release_timer != 0
+                            && message.wParam.0 == task_release_timer
+                        {
+                            let recording = recording_in(foreground_window());
+                            for (id, shortcut, ready, waited, epoch) in task_release.poll(
+                                std::time::Instant::now(),
+                                key_is_down,
+                                |registration, id, shortcut| {
+                                    !recording
+                                        && task_keys.resolve(registration) == Some((id, shortcut))
+                                },
+                            ) {
+                                crate::alt_diagnostics::task_shortcut(
+                                    id,
+                                    shortcut,
+                                    if ready {
+                                        "released_dispatch"
+                                    } else {
+                                        "release_timeout"
+                                    },
+                                    waited,
+                                );
+                                if ready {
+                                    with_hook_state(|state| {
+                                        let _ =
+                                            state.actions.send(HookAction::StartTask(id, epoch));
+                                    });
+                                }
+                            }
+                        } else if message.message == WM_HOTKEY
+                            && task_keys.contains(message.wParam.0 as i32)
+                        {
+                            if let Some((id, shortcut)) = task_keys.resolve(message.wParam.0 as i32)
+                            {
+                                let front = foreground_window();
+                                if recording_in(front) {
+                                    let _ = unsafe {
+                                        PostMessageW(
+                                            HWND(front as *mut _),
+                                            RECORD_SHORTCUT_KEY_MESSAGE,
+                                            WPARAM(shortcut.key as usize),
+                                            LPARAM((shortcut.modifiers as isize) << 24),
+                                        )
+                                    };
+                                } else {
+                                    with_hook_state(|state| {
+                                        state.input.cancel_alt();
+                                    });
+                                    // Stop an active task immediately. A new run waits until
+                                    // the shortcut has been released, so Alt+Q cannot turn
+                                    // its first F4/F5 into an Alt-modified application action.
+                                    let active = crate::workflow::scheduler::RUNTIME
+                                        .read()
+                                        .get(&id)
+                                        .is_some_and(|view| view.active);
+                                    if active {
+                                        task_release.cancel(id);
+                                        crate::alt_diagnostics::task_shortcut(
+                                            id,
+                                            shortcut,
+                                            "stop_dispatch",
+                                            0,
+                                        );
+                                        with_hook_state(|state| {
+                                            let _ = state.actions.send(HookAction::StopTask(id));
+                                        });
+                                    } else {
+                                        if task_release_timer == 0 {
+                                            task_release_timer =
+                                                unsafe { SetTimer(None, 0, 10, None) };
+                                        }
+                                        if task_release_timer != 0 {
+                                            task_release.arm(
+                                                message.wParam.0 as i32,
+                                                id,
+                                                shortcut,
+                                                std::time::Instant::now(),
+                                            );
+                                            crate::alt_diagnostics::task_shortcut(
+                                                id,
+                                                shortcut,
+                                                "waiting_release",
+                                                0,
+                                            );
+                                        } else {
+                                            crate::alt_diagnostics::task_shortcut(
+                                                id,
+                                                shortcut,
+                                                "release_timer_failed",
+                                                0,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else if message.message == RECOVER_RAW_UP {
                             crate::rapid_fire::raw_combo_up(
                                 message.wParam.0 as u16,
                                 message.lParam.0 as u32,
@@ -430,7 +536,14 @@ impl GlobalHooks {
                                 DispatchMessageW(&message);
                             }
                         }
+                        if task_release.is_empty() && task_release_timer != 0 {
+                            let _ = unsafe { KillTimer(None, task_release_timer) };
+                            task_release_timer = 0;
+                        }
                     }
+                }
+                if task_release_timer != 0 {
+                    let _ = unsafe { KillTimer(None, task_release_timer) };
                 }
                 INPUT_THREAD.store(0, Ordering::Release);
                 HOOK_STATE.with(|state| *state.borrow_mut() = None);
@@ -632,11 +745,14 @@ impl HookState {
                         HWND(foreground as *mut _),
                         RECORD_SHORTCUT_KEY_MESSAGE,
                         WPARAM(usize::from(chord.key)),
-                        LPARAM(if chord.action == ChordAction::BindWindow {
-                            1 << 29
-                        } else {
-                            0
-                        }),
+                        LPARAM(
+                            ((chord.modifiers.0 as isize) << 24)
+                                | if chord.action == ChordAction::BindWindow {
+                                    1 << 29
+                                } else {
+                                    0
+                                },
+                        ),
                     )
                 };
             }
@@ -650,7 +766,6 @@ impl HookState {
             ChordAction::NextProfile => HookAction::NextProfile,
             ChordAction::ToggleRepeat => HookAction::ToggleRepeat,
             ChordAction::BindWindow => HookAction::Bind(point.map(window_at_point)),
-            ChordAction::ToggleWorkflow => HookAction::ToggleWorkflow,
         };
         self.actions.send(action).is_ok()
     }
@@ -716,7 +831,7 @@ impl HookState {
             }
         }
 
-        let needs_foreground = matches!(key, VK_LEFT_ALT | VK_Z | VK_X | VK_SPACE);
+        let needs_foreground = matches!(key, VK_LEFT_ALT | VK_Z | VK_SPACE);
         let foreground = if needs_foreground {
             foreground_window()
         } else {
@@ -774,6 +889,10 @@ impl HookState {
             }
         }
 
+        if crate::workflow::shortcut::matches(key, shortcut_modifiers(event).0) {
+            // Registered task shortcuts must reach Windows, without arming rapid fire.
+            return false;
+        }
         // Remote input can invoke commands but cannot arm physical-key repeat.
         if injected {
             return false;
@@ -1131,6 +1250,7 @@ mod tests {
         let mut engine = crate::engine::AutomationEngine::spawn(
             queue,
             commands.clone(),
+            Arc::new(RwLock::new(config.workflow.clone())),
             Arc::new(RwLock::new(config)),
             running.clone(),
             Arc::new(RwLock::new(vec![false; crate::config::KEY_SLOT_COUNT])),
@@ -1356,12 +1476,14 @@ mod tests {
     fn fixed_shortcuts_dispatch_to_independent_engines() {
         let (tx, rx) = mpsc::channel();
         HookAction::Toggle.dispatch(&tx, || unreachable!(), |_| unreachable!());
-        HookAction::ToggleWorkflow.dispatch(&tx, || unreachable!(), |_| unreachable!());
+        HookAction::StartTask(42, 7).dispatch(&tx, || unreachable!(), |_| unreachable!());
+        HookAction::StopTask(42).dispatch(&tx, || unreachable!(), |_| unreachable!());
         assert_eq!(rx.try_recv().unwrap(), AppCommand::ToggleRunning);
-        assert_eq!(rx.try_recv().unwrap(), AppCommand::ToggleWorkflow);
+        assert_eq!(rx.try_recv().unwrap(), AppCommand::StartTaskShortcut(42, 7));
+        assert_eq!(rx.try_recv().unwrap(), AppCommand::StopTask(42));
         assert_eq!(
-            matching_chord(VK_X, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0)),
-            Some(ChordAction::ToggleWorkflow)
+            matching_chord(0x58, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0)),
+            None
         );
     }
 

@@ -1,6 +1,8 @@
 pub mod clipboard;
 pub mod platform;
 pub mod scheduler;
+pub mod shortcut;
+pub mod store;
 #[cfg(test)]
 mod tests;
 pub mod ui;
@@ -33,6 +35,11 @@ pub struct Workflow {
 pub struct TaskBook {
     pub tasks: Vec<Task>,
 }
+impl TaskBook {
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,6 +47,7 @@ pub struct Task {
     pub id: u64,
     pub name: String,
     pub enabled: bool,
+    pub shortcut: Option<shortcut::Shortcut>,
     /// 0 repeats until stopped; new and legacy tasks run once by default.
     pub repeat_count: u32,
     pub start_delay_ms: u32,
@@ -52,6 +60,7 @@ impl Default for Task {
             id: fastrand::u64(1..),
             name: "新任务".into(),
             enabled: true,
+            shortcut: None,
             repeat_count: 1,
             start_delay_ms: 0,
             interval_ms: 5000,
@@ -105,6 +114,7 @@ impl<'de> Deserialize<'de> for TaskBook {
                         poll_ms,
                         region,
                     } if step.enabled
+                        && step.delay_ms == 0
                         && old.peek().is_some_and(|next| {
                             next.enabled
                                 && matches!(
@@ -302,6 +312,20 @@ pub struct Picture {
 impl Picture {
     pub fn from_image(name: String, image: &RgbaImage) -> Result<Self> {
         vision::Template::new(image)?;
+        Self::encode(name, image)
+    }
+    pub fn for_monitor(name: String, image: &RgbaImage) -> Result<Self> {
+        ensure!(
+            image.width() >= 1
+                && image.height() >= 1
+                && image.width() <= 4096
+                && image.height() <= 4096
+                && image.width() as u64 * image.height() as u64 <= 2_000_000,
+            "监控图片每边最多 4096 像素，总像素最多 200 万"
+        );
+        Self::encode(name, image)
+    }
+    fn encode(name: String, image: &RgbaImage) -> Result<Self> {
         let mut bytes = std::io::Cursor::new(Vec::new());
         image.write_to(&mut bytes, image::ImageFormat::Png)?;
         Ok(Self {
@@ -310,15 +334,31 @@ impl Picture {
         })
     }
     pub fn decode(&self) -> Result<RgbaImage> {
-        ensure!(self.png.len() <= 2 * 1024 * 1024, "模板文件超过 2 MiB");
+        self.decode_with_limit(512, 4 * 1024 * 1024)
+    }
+    pub fn decode_monitor(&self) -> Result<RgbaImage> {
+        let image = self.decode_with_limit(4096, 16 * 1024 * 1024)?;
+        ensure!(
+            image.width() as u64 * image.height() as u64 <= 2_000_000,
+            "监控图片总像素最多 200 万"
+        );
+        Ok(image)
+    }
+    fn decode_with_limit(&self, side: u32, allocation: u64) -> Result<RgbaImage> {
+        let max_bytes = if side > 512 {
+            8 * 1024 * 1024
+        } else {
+            2 * 1024 * 1024
+        };
+        ensure!(self.png.len() <= max_bytes, "模板文件超过大小限制");
         let mut reader = image::ImageReader::with_format(
             std::io::Cursor::new(self.png.as_slice()),
             image::ImageFormat::Png,
         );
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(512);
-        limits.max_image_height = Some(512);
-        limits.max_alloc = Some(4 * 1024 * 1024);
+        limits.max_image_width = Some(side);
+        limits.max_image_height = Some(side);
+        limits.max_alloc = Some(allocation);
         reader.limits(limits);
         Ok(reader.decode()?.to_rgba8())
     }
@@ -514,8 +554,7 @@ impl Workflow {
 
 pub fn locate(
     frame: &RgbaImage,
-    templates: &[vision::Template],
-    threshold: u16,
+    matcher: &vision::Matcher,
     region: Option<Region>,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<Option<vision::Hit>> {
@@ -535,30 +574,12 @@ pub fn locate(
     } else {
         (frame, 0, 0)
     };
-    let mut hits = Vec::new();
-    for template in templates {
-        if let Some(mut hit) = template.find(search, threshold, &mut check)? {
-            hit.x += ox;
-            hit.y += oy;
-            hits.push(hit);
-        }
+    let mut hit = matcher.find(search, &mut check)?;
+    if let Some(hit) = &mut hit {
+        hit.x += ox;
+        hit.y += oy;
     }
-    let Some(mut best) = hits
-        .iter()
-        .copied()
-        .max_by(|a, b| a.score.total_cmp(&b.score))
-    else {
-        return Ok(None);
-    };
-    best.ambiguous |= hits.iter().any(|h| {
-        h.ambiguous
-            || ((h.x >= best.x + best.width
-                || best.x >= h.x + h.width
-                || h.y >= best.y + best.height
-                || best.y >= h.y + h.height)
-                && best.score - h.score < 0.03)
-    });
-    Ok(Some(best))
+    Ok(hit)
 }
 
 // Keep the original recipient for every held key, even after a later mouse step.
@@ -634,9 +655,12 @@ impl Control<'_> {
                     self.stopped = true;
                     self.stop_all = true;
                 }
-                Ok(AppCommand::StopTask(id)) if id == self.task_id => self.stopped = true,
+                Ok(AppCommand::StopTask(id) | AppCommand::ToggleTask(id)) if id == self.task_id => {
+                    self.stopped = true
+                }
                 Ok(
                     command @ (AppCommand::StartTask(_)
+                    | AppCommand::ToggleTask(_)
                     | AppCommand::StopTask(_)
                     | AppCommand::RunTaskOnce(_)
                     | AppCommand::StartWorkflow
@@ -646,7 +670,12 @@ impl Control<'_> {
                     self.binding.is_current(&self.snapshot),
                     "绑定目标已更改，任务已停止"
                 ),
-                Ok(AppCommand::Start | AppCommand::StopAutomatic | AppCommand::ToggleRunning) => {}
+                Ok(
+                    AppCommand::Start
+                    | AppCommand::StartTaskShortcut(..)
+                    | AppCommand::StopAutomatic
+                    | AppCommand::ToggleRunning,
+                ) => {}
                 Err(TryRecvError::Empty) => break,
             }
             if self.stopped {
@@ -690,6 +719,7 @@ pub fn execute(
 
 pub struct Outcome {
     pub exit: bool,
+    pub stopped: bool,
     pub stop_all: bool,
     pub pending: Vec<AppCommand>,
     pub result: std::result::Result<(), String>,
@@ -749,11 +779,19 @@ fn execute_with_capture(
             .iter()
             .map(|step| {
                 control.check()?;
-                if let Action::Find { templates, .. } | Action::ImageClick { templates, .. } =
-                    &step.action
+                if let Action::Find {
+                    templates,
+                    threshold,
+                    ..
+                }
+                | Action::ImageClick {
+                    templates,
+                    threshold,
+                    ..
+                } = &step.action
                 {
                     if step.enabled {
-                        return templates
+                        let templates = templates
                             .iter()
                             .map(|p| {
                                 control.check()?;
@@ -766,12 +804,14 @@ fn execute_with_capture(
                                 );
                                 vision::Template::new(&image)
                             })
-                            .collect::<Result<Vec<_>>>();
+                            .collect::<Result<Vec<_>>>()?;
+                        return vision::Matcher::prepare(&templates, *threshold).map(Some);
                     }
                 }
-                Ok(Vec::new())
+                Ok(None)
             })
             .collect::<Result<Vec<_>>>()?;
+        scheduler::phase(task_id, "等待自动按键释放", None);
         let mut output_request = output.request_workflow();
         let _exclusive = loop {
             control.check()?;
@@ -800,9 +840,50 @@ fn execute_with_capture(
                 Action::ImageClick { .. } => "image_click",
             };
             if let Some(view) = scheduler::RUNTIME.write().get_mut(&task_id) {
+                view.step = index + 1;
+                view.steps = workflow.steps.len();
+                view.phase = match kind {
+                    "keyboard" => "发送按键",
+                    "mouse" => "移动并点击",
+                    "image_find" => "寻找图像",
+                    _ => "识图并点击",
+                }
+                .into();
+                if let Action::KeySequence { keys, mode, .. } = &step.action {
+                    let names = keys
+                        .iter()
+                        .take(4)
+                        .map(|key| {
+                            crate::hotkey::key_display_name(*key)
+                                .trim_end_matches('键')
+                                .to_owned()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" + ");
+                    view.phase = format!(
+                        "{} {}{}",
+                        match mode {
+                            KeyMode::Tap => "点按",
+                            KeyMode::Hold | KeyMode::Down => "按住",
+                            KeyMode::Up => "松开",
+                        },
+                        names,
+                        if keys.len() > 4 { " …" } else { "" }
+                    );
+                } else if let Action::Mouse { x, y, kind, .. } = &step.action {
+                    view.phase = format!(
+                        "{} ({x}, {y})",
+                        if *kind == MouseKind::Move {
+                            "移动"
+                        } else {
+                            "点击"
+                        }
+                    );
+                }
+                view.deadline = None;
                 view.message = format!(
                     "第 {} 轮 · 第 {}/{} 步",
-                    view.runs + 1,
+                    view.finished_rounds() + 1,
                     index + 1,
                     workflow.steps.len()
                 );
@@ -852,6 +933,11 @@ fn execute_with_capture(
                         }
                     }
                     if *mode == KeyMode::Hold {
+                        scheduler::phase(
+                            task_id,
+                            "按住按键",
+                            Some(Instant::now() + Duration::from_millis(u64::from(*hold_ms))),
+                        );
                         control.wait(*hold_ms)?;
                         for &vk in keys.iter().rev() {
                             held_keys.up(vk)?;
@@ -914,19 +1000,29 @@ fn execute_with_capture(
                             control.wait(ms)
                         })?;
                     }
+                    // Posted keys may still be waiting for the target to repaint.
+                    // GDI returns immediately; give the first frame a cancellable
+                    // settling period without sending any input a second time.
+                    scheduler::phase(
+                        task_id,
+                        "等待画面刷新",
+                        Some(Instant::now() + Duration::from_millis(100)),
+                    );
+                    control.wait(100)?;
                     let deadline = Instant::now()
                         + Duration::from_millis(u64::from(if *timeout_ms == 0 {
                             5000
                         } else {
                             *timeout_ms
                         }));
+                    scheduler::phase(task_id, "寻找图像", Some(deadline));
                     let mut frames = 0u32;
                     crate::logging::log_event("workflow_image", &format!(
-                        "event=search_started templates={} threshold={threshold} timeout_ms={timeout_ms} poll_ms={poll_ms} region={region:?}", prepared[index].len()
+                        "event=search_started templates={} threshold={threshold} timeout_ms={timeout_ms} poll_ms={poll_ms} region={region:?}", prepared[index].as_ref().unwrap().len()
                     ));
                     loop {
                         let snap = control.snapshot.clone();
-                        let frame = capture(&snap, &mut || {
+                        let captured = capture(&snap, &mut || {
                             control.check()?;
                             if let Action::ImageClick { click, .. } = &step.action {
                                 platform::ensure_image_foreground(&snap, click)?;
@@ -934,17 +1030,37 @@ fn execute_with_capture(
                             ensure!(Instant::now() <= deadline, "识图等待超时");
                             Ok(())
                         })
-                        .context("识图截图阶段失败")?;
+                        .context("识图截图阶段失败");
+                        let frame = match captured {
+                            Ok(frame) => frame,
+                            Err(error) => {
+                                control.check()?;
+                                if *timeout_ms == 0 || Instant::now() >= deadline {
+                                    return Err(error);
+                                }
+                                crate::logging::log_error("workflow_image_capture_retry", &error);
+                                control.wait(
+                                    (*poll_ms).min(
+                                        deadline
+                                            .saturating_duration_since(Instant::now())
+                                            .as_millis()
+                                            as u32,
+                                    ),
+                                )?;
+                                continue;
+                            }
+                        };
                         frames += 1;
-                        let hit = locate(&frame, &prepared[index], *threshold, *region, || {
-                            control.check()?;
-                            if let Action::ImageClick { click, .. } = &step.action {
-                                platform::ensure_image_foreground(&snap, click)?;
-                            }
-                            ensure!(Instant::now() <= deadline, "识图等待超时");
-                            Ok(())
-                        })
-                        .context("图像匹配阶段失败")?;
+                        let hit =
+                            locate(&frame, prepared[index].as_ref().unwrap(), *region, || {
+                                control.check()?;
+                                if let Action::ImageClick { click, .. } = &step.action {
+                                    platform::ensure_image_foreground(&snap, click)?;
+                                }
+                                ensure!(Instant::now() <= deadline, "识图等待超时");
+                                Ok(())
+                            })
+                            .context("图像匹配阶段失败")?;
                         if let Some(hit) = hit {
                             crate::logging::log_event("workflow_image", &format!(
                                 "event=matched frames={frames} frame={}x{} score={:.5} center={:?} ambiguous={} elapsed_ms={}",
@@ -968,6 +1084,7 @@ fn execute_with_capture(
                                     unreachable!()
                                 };
                                 platform::ensure_image_foreground(&snap, click)?;
+                                scheduler::phase(task_id, "已找到图像 · 准备点击", None);
                                 let recipient = platform::mouse_image_bound(
                                     binding,
                                     &snap,
@@ -993,6 +1110,7 @@ fn execute_with_capture(
                             );
                             break;
                         }
+                        crate::image_match::record_miss(&frame, true);
                         ensure!(
                             *timeout_ms != 0 && Instant::now() < deadline,
                             "识图未匹配，后续点击已停止"
@@ -1017,7 +1135,6 @@ fn execute_with_capture(
                         let (found, size) = last_match.take().context("没有可点击的识图结果")?;
                         let Action::Find {
                             templates: _,
-                            threshold,
                             region,
                             ..
                         } = &workflow.steps[found].action
@@ -1041,13 +1158,14 @@ fn execute_with_capture(
                         .context("点击复核截图阶段失败")?;
                         ensure!(frame.dimensions() == size, "窗口尺寸已变化，请重新识图");
                         expected_size = Some(size);
-                        let hit = locate(&frame, &prepared[found], *threshold, *region, || {
-                            control.check()?;
-                            platform::ensure_image_foreground(&snap, &ClickOptions::default())?;
-                            ensure!(Instant::now() <= deadline, "点击复核超时，请缩小搜索区域");
-                            Ok(())
-                        })?
-                        .context("点击前复核未匹配，已停止")?;
+                        let hit =
+                            locate(&frame, prepared[found].as_ref().unwrap(), *region, || {
+                                control.check()?;
+                                platform::ensure_image_foreground(&snap, &ClickOptions::default())?;
+                                ensure!(Instant::now() <= deadline, "点击复核超时，请缩小搜索区域");
+                                Ok(())
+                            })?
+                            .context("点击前复核未匹配，已停止")?;
                         ensure!(!hit.ambiguous, "点击前复核有多个目标，已停止");
                         hit.center()
                     } else {
@@ -1110,6 +1228,13 @@ fn execute_with_capture(
                     }
                 }
             }
+            if step.delay_ms > 0 {
+                scheduler::phase(
+                    task_id,
+                    "步骤完成 · 等待下一步",
+                    Some(Instant::now() + Duration::from_millis(u64::from(step.delay_ms))),
+                );
+            }
             control.wait(step.delay_ms)?;
             crate::logging::log_event(
                 "workflow_step",
@@ -1135,11 +1260,12 @@ fn execute_with_capture(
                 "workflow_task",
                 &format!("task_id={task_id} step={current_step} error={e:#}"),
             );
-            format!("任务编排停止：{e:#}")
+            format!("当前轮中断：{e:#}")
         }
     };
     Outcome {
         exit: control.exit,
+        stopped: control.stopped,
         stop_all: control.stop_all,
         pending: control.pending,
         result: result.map_err(|e| format!("{e:#}")),

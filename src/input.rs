@@ -3,7 +3,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::stealth;
 use crate::window::{BoundWindow, KeyboardFocus, KeyboardTarget};
 
 pub struct ManualReceiver<'a> {
@@ -186,14 +185,9 @@ impl AutomaticReceiver {
         }
     }
 
-    pub(crate) fn down(&self, bound: &BoundWindow, vk: u16, held: bool) -> Result<()> {
+    pub(crate) fn down(&self, bound: &BoundWindow, vk: u16, _held: bool) -> Result<()> {
         let flags = keyboard_flags(self.thread_id, vk);
-        let lparam = if held {
-            flags as isize
-        } else {
-            stealth::randomize_lparam(flags, false)
-        };
-        self.post(bound, vk, WM_KEYDOWN, lparam)
+        self.post(bound, vk, WM_KEYDOWN, flags as isize)
     }
 
     pub(crate) fn repeat(&self, bound: &BoundWindow, vk: u16) -> Result<()> {
@@ -524,6 +518,23 @@ pub(crate) mod tests {
             (D, WM_KEYUP, 3 << 30),
             (A, WM_KEYUP, 3 << 30),
         ]);
+    }
+
+    #[test]
+    fn automatic_key_messages_have_exactly_one_repeat_and_no_reserved_bits() {
+        let root = HiddenWindow::create(HWND::default());
+        let bound = BoundWindow::capture_for_test(root.0).unwrap();
+        let receiver = AutomaticReceiver::for_run(&bound);
+        for held in [false, true] {
+            for _ in 0..100 {
+                receiver.down(&bound, 0x74, held).unwrap();
+                let message = root.key_message().unwrap();
+                assert_eq!(message.lParam.0 & 0xffff, 1);
+                assert_eq!(message.lParam.0 & (0xf << 25), 0);
+                receiver.up(&bound, 0x74).unwrap();
+                assert_eq!(root.key_message().unwrap().message, WM_KEYUP);
+            }
+        }
     }
 
     #[test]

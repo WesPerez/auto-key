@@ -1,6 +1,86 @@
 use super::*;
 
 #[test]
+fn alt_q_release_precedes_f5_f4_and_image_capture_without_desktop_input() {
+    use crate::input::tests::HiddenWindow;
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+    let root = HiddenWindow::create(HWND::default());
+    let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut gate = shortcut::ReleaseGate::default();
+    let at = Instant::now();
+    gate.arm(
+        1001,
+        42,
+        shortcut::Shortcut {
+            key: 0x51,
+            modifiers: 1,
+        },
+        at,
+    );
+    assert!(gate.poll(at, |vk| vk == 0xA4, |_, _, _| true).is_empty());
+    assert!(root.key_message().is_none());
+    assert!(gate
+        .poll(at + Duration::from_millis(100), |_| false, |_, _, _| true)
+        .is_empty());
+    let ready = gate.poll(at + Duration::from_millis(140), |_| false, |_, _, _| true);
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].2);
+    let frame = RgbaImage::from_fn(8, 8, |x, y| {
+        image::Rgba([(x * 30) as u8, (y * 30) as u8, 0, 255])
+    });
+    let workflow = Workflow {
+        steps: vec![
+            Step {
+                enabled: true,
+                delay_ms: 0,
+                action: Action::KeySequence {
+                    keys: vec![0x74, 0x73],
+                    interval_ms: 10,
+                    mode: KeyMode::Hold,
+                    hold_ms: 50,
+                },
+            },
+            Step::new(Action::Find {
+                templates: vec![Picture::from_image("test".into(), &frame).unwrap()],
+                threshold: 950,
+                timeout_ms: 1000,
+                poll_ms: 100,
+                region: None,
+            }),
+        ],
+    };
+    let mut frames = 0;
+    let outcome = execute_with_capture(
+        &workflow,
+        &rx,
+        &binding,
+        binding.snapshot().unwrap(),
+        &Arc::new(OutputGate::default()),
+        &RwLock::new(String::new()),
+        42,
+        |_, _| {
+            frames += 1;
+            let events: Vec<_> = std::iter::from_fn(|| root.key_message())
+                .map(|m| (m.message, m.wParam.0))
+                .collect();
+            assert_eq!(
+                events,
+                [
+                    (WM_KEYDOWN, 0x74),
+                    (WM_KEYDOWN, 0x73),
+                    (WM_KEYUP, 0x73),
+                    (WM_KEYUP, 0x74)
+                ]
+            );
+            Ok(frame.clone())
+        },
+    );
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    assert_eq!(frames, 1);
+}
+
+#[test]
 fn clicks_default_to_100ms_move_wait_and_migrate_old_selectors_to_automatic() {
     let old: ClickOptions =
         serde_json::from_str(r#"{"method":"Synchronous","target":"Root","hold_ms":40}"#).unwrap();
@@ -412,17 +492,18 @@ fn task_repeat_defaults_are_once_for_new_and_legacy_configs() {
 
 #[test]
 fn legacy_migration_merges_only_explicit_enabled_left_clicks() {
-    for (find_enabled, click_enabled, right, merge) in [
-        (true, true, false, true),
-        (true, false, false, false),
-        (true, true, true, false),
-        (false, true, false, false),
+    for (find_enabled, click_enabled, right, delay, merge) in [
+        (true, true, false, 0, true),
+        (true, true, false, 100, false),
+        (true, false, false, 0, false),
+        (true, true, true, 0, false),
+        (false, true, false, 0, false),
     ] {
         let old = Workflow {
             steps: vec![
                 Step {
                     enabled: find_enabled,
-                    delay_ms: 100,
+                    delay_ms: delay,
                     action: Action::Find {
                         templates: vec![],
                         threshold: 950,
@@ -748,7 +829,7 @@ fn stop_during_text_input_and_binding_loss_prevent_later_output() {
     }
 }
 
-/// Real GDI text, native edit child, WGC/PrintWindow and posted mouse messages.
+/// Real GDI text, native edit child, GDI/PrintWindow and posted mouse messages.
 /// Explicit opt-in; creates a visible non-activating fixture. Do not run during background-only work.
 #[test]
 #[ignore = "requires explicit permission for a visible native capture fixture"]
@@ -942,9 +1023,14 @@ fn native_text_capture_match_click() {
             width: 20,
             height: 25,
         };
-        let roi_hit = locate(&duplicate, &prepared, 950, Some(roi), || Ok(()))
-            .unwrap()
-            .unwrap();
+        let roi_hit = locate(
+            &duplicate,
+            &vision::Matcher::prepare(&prepared, 950).unwrap(),
+            Some(roi),
+            || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
         assert!(!roi_hit.ambiguous);
         assert_eq!((roi_hit.x, roi_hit.y), (50, 10));
         // Dense desktop-size scan, with real glyph template and no sampling/grid alignment shortcut.
@@ -974,4 +1060,72 @@ fn native_text_capture_match_click() {
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
+}
+
+#[test]
+fn image_wait_retries_capture_and_stale_frame_without_replaying_keys() {
+    use crate::input::tests::HiddenWindow;
+    use windows::Win32::Foundation::HWND;
+    let root = HiddenWindow::create(HWND::default());
+    let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
+    let template = RgbaImage::from_fn(9, 9, |x, y| {
+        image::Rgba([
+            (x * 21) as u8,
+            (y * 23) as u8,
+            ((x * y * 7) % 256) as u8,
+            255,
+        ])
+    });
+    let workflow = Workflow {
+        steps: vec![
+            Step {
+                enabled: true,
+                delay_ms: 0,
+                action: Action::KeySequence {
+                    keys: vec![0x74],
+                    mode: KeyMode::Tap,
+                    hold_ms: 0,
+                    interval_ms: 0,
+                },
+            },
+            Step {
+                enabled: true,
+                delay_ms: 0,
+                action: Action::Find {
+                    templates: vec![Picture::from_image("target".into(), &template).unwrap()],
+                    threshold: 900,
+                    timeout_ms: 2000,
+                    poll_ms: 50,
+                    region: None,
+                },
+            },
+        ],
+    };
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut captures = 0;
+    let started = Instant::now();
+    let result = execute_with_capture(
+        &workflow,
+        &rx,
+        &binding,
+        binding.snapshot().unwrap(),
+        &Arc::new(OutputGate::default()),
+        &RwLock::new(String::new()),
+        4242,
+        |_, check| {
+            check()?;
+            captures += 1;
+            assert!(started.elapsed() >= Duration::from_millis(100));
+            match captures {
+                1 => anyhow::bail!("transient capture"),
+                2 => Ok(RgbaImage::from_pixel(40, 40, image::Rgba([200; 4]))),
+                _ => Ok(template.clone()),
+            }
+        },
+    );
+    assert!(result.result.is_ok(), "{:?}", result.result);
+    assert_eq!(captures, 3);
+    assert_eq!(root.key_message().unwrap().wParam.0, 0x74);
+    assert_eq!(root.key_message().unwrap().wParam.0, 0x74);
+    assert!(root.key_message().is_none());
 }

@@ -64,43 +64,6 @@ impl Drop for CancelCapture {
     }
 }
 
-fn transient_capture_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        let code = cause
-            .downcast_ref::<windows::core::Error>()
-            .map(|e| e.code().0 as u32)
-            .or_else(|| match cause.downcast_ref::<xcap::XCapError>() {
-                Some(xcap::XCapError::WindowsCoreError(e)) => Some(e.code().0 as u32),
-                _ => None,
-            });
-        matches!(code, Some(0x800700AA | 0x80070020 | 0x887A000A))
-    })
-}
-
-fn retry_capture<T>(
-    mut capture: impl FnMut() -> Result<T>,
-    mut wait: impl FnMut(u32) -> Result<()>,
-) -> Result<T> {
-    for attempt in 0..3 {
-        wait(0)?;
-        match capture() {
-            Ok(frame) => return Ok(frame),
-            Err(error) if attempt < 2 && transient_capture_error(&error) => {
-                crate::logging::log_event(
-                    "workflow_capture",
-                    &format!(
-                        "stage=wgc event=busy_retry attempt={} error={error:#}",
-                        attempt + 1
-                    ),
-                );
-                wait(50 * (attempt + 1))?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!()
-}
-
 pub fn client_size(target: &BoundWindow) -> Result<(u32, u32)> {
     let _dpi = Dpi::enter();
     ensure!(target.validate(), "绑定窗口已失效");
@@ -207,27 +170,6 @@ pub fn capture(
     }
 }
 
-fn frame_bounds(hwnd: HWND) -> Result<RECT> {
-    use windows::Win32::Graphics::Dwm::*;
-    let mut rect = RECT::default();
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut rect as *mut RECT).cast(),
-            std::mem::size_of::<RECT>() as u32,
-        )?;
-    }
-    ensure!(
-        rect.right > rect.left
-            && rect.bottom > rect.top
-            && (rect.right - rect.left) as u64 * (rect.bottom - rect.top) as u64
-                <= MAX_PIXELS + 2_000_000,
-        "窗口外框过大或为空"
-    );
-    Ok(rect)
-}
-
 fn capture_native(
     target: &BoundWindow,
     check: &mut impl FnMut() -> Result<()>,
@@ -240,103 +182,214 @@ fn capture_native(
         !unsafe { IsHungAppWindow(hwnd).as_bool() },
         "目标窗口无响应"
     );
-    let outer = frame_bounds(hwnd)?;
     let mut origin = POINT::default();
-    unsafe {
-        ensure!(
-            ClientToScreen(hwnd, &mut origin).as_bool(),
-            "客户区坐标读取失败"
-        );
-    }
-    let wgc = retry_capture(
-        || -> Result<RgbaImage> {
-            let window = xcap::Window::all()
-                .context("WGC 枚举窗口失败")?
-                .into_iter()
-                .find(|w| w.id().ok() == Some(target.hwnd() as u32))
-                .context("WGC 未找到窗口")?;
-            let image = window.capture_image().context("WGC 取帧失败")?;
-            ensure!(
-                image.width() as u64 * image.height() as u64 <= MAX_PIXELS + 2_000_000,
-                "截图过大"
-            );
-            // Fail closed on scaled/cropped WGC surfaces; native fallback uses exact client pixels.
-            ensure!(
-                image.dimensions()
-                    == (
-                        (outer.right - outer.left) as u32,
-                        (outer.bottom - outer.top) as u32
-                    ),
-                "WGC 外框比例变化"
-            );
-            let (x, y) = (origin.x - outer.left, origin.y - outer.top);
-            ensure!(
-                x >= 0
-                    && y >= 0
-                    && x as u32 + size.0 <= image.width()
-                    && y as u32 + size.1 <= image.height(),
-                "WGC 客户区越界"
-            );
-            Ok(image::imageops::crop_imm(&image, x as u32, y as u32, size.0, size.1).to_image())
-        },
-        |ms| {
-            let until = Instant::now() + Duration::from_millis(u64::from(ms));
-            loop {
-                check()?;
-                let remaining = until.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Ok(());
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
-            }
-        },
-    );
-    let image = match wgc {
-        Ok(image) => {
-            crate::logging::log_event(
-                "workflow_capture",
-                &format!("stage=wgc root={:x} event=frame_captured", target.hwnd()),
-            );
-            image
-        }
-        Err(wgc) => {
-            check()?;
-            crate::logging::log_event(
-                "workflow_capture",
-                &format!(
-                    "stage=wgc root={:x} event=fallback_to_printwindow error={wgc:#}",
-                    target.hwnd()
-                ),
-            );
-            let image = print_client(hwnd, size)
-                .with_context(|| format!("WGC: {wgc:#}; 原生截图也失败"))?;
-            crate::logging::log_event(
-                "workflow_capture",
-                &format!(
-                    "stage=printwindow root={:x} event=frame_captured",
-                    target.hwnd()
-                ),
-            );
-            image
-        }
-    };
-    check()?;
-    let after = frame_bounds(hwnd)?;
-    let mut after_origin = POINT::default();
-    unsafe {
-        ensure!(
-            ClientToScreen(hwnd, &mut after_origin).as_bool(),
-            "客户区坐标读取失败"
-        );
-    }
     ensure!(
-        target.validate()
-            && client_size(target)? == size
-            && outer == after
-            && origin == after_origin,
+        unsafe { ClientToScreen(hwnd, &mut origin).as_bool() },
+        "客户区坐标读取失败"
+    );
+    let coverage = client_coverage(hwnd, origin, size)?;
+    let visible = coverage.is_some();
+    check()?;
+    let mut image = read_client(hwnd, size, visible.then_some(origin))?;
+    check()?;
+    let mut after = POINT::default();
+    ensure!(
+        unsafe { ClientToScreen(hwnd, &mut after).as_bool() },
+        "客户区坐标读取失败"
+    );
+    ensure!(
+        target.validate() && client_size(target)? == size && origin == after,
         "截图期间窗口位置或尺寸改变，请重试"
     );
+    if visible {
+        ensure!(
+            client_coverage(hwnd, origin, size)? == coverage,
+            "截图期间目标被遮挡，请重试"
+        );
+    }
+    if let Some(covered) = &coverage {
+        mask_covered(&mut image, origin, covered);
+    }
+    let samples: Vec<_> = image.pixels().step_by(64).collect();
+    let dark_percent = samples
+        .iter()
+        .filter(|p| p.0[..3].iter().all(|v| *v <= 8))
+        .count()
+        * 100
+        / samples.len().max(1);
+    let masked_percent =
+        samples.iter().filter(|p| p.0[3] == 0).count() * 100 / samples.len().max(1);
+    crate::logging::log_event(
+        "workflow_capture",
+        &format!(
+            "stage={} root={:x} event=frame_captured covered_rects={} dark_percent={dark_percent} masked_percent={masked_percent} origin=({},{})",
+            if visible {
+                "screen_client"
+            } else {
+                "printwindow"
+            },
+            target.hwnd(),
+            coverage.as_ref().map_or(0, Vec::len), origin.x, origin.y
+        ),
+    );
     Ok(image)
+}
+
+// Keep visible client pixels even under a small overlay. Obscured pixels get
+// alpha=0 and are excluded by both consumers, never recognized as target content.
+fn client_coverage(
+    hwnd: HWND,
+    origin: POINT,
+    (width, height): (u32, u32),
+) -> Result<Option<Vec<RECT>>> {
+    fn cloaked(window: HWND) -> Option<bool> {
+        use windows::Win32::Graphics::Dwm::*;
+        let mut value = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED,
+                (&mut value as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .ok()
+        .map(|()| value != 0)
+    }
+    struct Probe {
+        target: HWND,
+        rect: RECT,
+        reached: bool,
+        blocked: bool,
+        covered: Vec<RECT>,
+    }
+    unsafe extern "system" fn visit(window: HWND, param: LPARAM) -> BOOL {
+        let probe = &mut *(param.0 as *mut Probe);
+        if window == probe.target {
+            probe.reached = true;
+            return false.into();
+        }
+        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+            return true.into();
+        }
+        if cloaked(window) == Some(true) {
+            return true.into();
+        }
+        let mut other = RECT::default();
+        if GetWindowRect(window, &mut other).is_err() {
+            probe.blocked = true;
+            return false.into();
+        }
+        // GetWindowRect includes invisible resize margins on modern Windows.
+        // Prefer the compositor bounds when available.
+        let mut extended = RECT::default();
+        use windows::Win32::Graphics::Dwm::*;
+        if DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut extended as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+        {
+            other = extended;
+        }
+        if rectangles_overlap(probe.rect, other) {
+            if other.left <= probe.rect.left
+                && other.top <= probe.rect.top
+                && other.right >= probe.rect.right
+                && other.bottom >= probe.rect.bottom
+            {
+                probe.blocked = true;
+                return false.into();
+            }
+            probe.covered.push(other);
+        }
+        true.into()
+    }
+    // WS_VISIBLE can remain set on another virtual desktop. Unknown DWM
+    // visibility must also use window rendering, never unrelated screen pixels.
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } || cloaked(hwnd) != Some(false) {
+        return Ok(None);
+    }
+    let rect = RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + width as i32,
+        bottom: origin.y + height as i32,
+    };
+    let desktop = unsafe {
+        RECT {
+            left: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            top: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            right: GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    };
+    if !rectangles_overlap(rect, desktop) {
+        return Ok(None);
+    }
+    // A one-pixel offscreen edge must not force the entire accelerated app
+    // through PrintWindow. Keep client coordinates and exclude only that edge.
+    let covered = outside_desktop(rect, desktop);
+    let mut probe = Probe {
+        target: hwnd,
+        rect,
+        reached: false,
+        blocked: false,
+        covered,
+    };
+    // Returning FALSE intentionally ends enumeration after the first obstruction/target.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&mut probe as *mut Probe) as isize)) };
+    Ok((probe.reached && !probe.blocked).then_some(probe.covered))
+}
+#[cfg(test)]
+fn client_uncovered(hwnd: HWND, origin: POINT, size: (u32, u32)) -> Result<bool> {
+    Ok(client_coverage(hwnd, origin, size)?.is_some_and(|covered| covered.is_empty()))
+}
+fn outside_desktop(rect: RECT, desktop: RECT) -> Vec<RECT> {
+    let mut covered = Vec::new();
+    if rect.left < desktop.left {
+        covered.push(RECT {
+            right: desktop.left,
+            ..rect
+        });
+    }
+    if rect.right > desktop.right {
+        covered.push(RECT {
+            left: desktop.right,
+            ..rect
+        });
+    }
+    if rect.top < desktop.top {
+        covered.push(RECT {
+            bottom: desktop.top,
+            ..rect
+        });
+    }
+    if rect.bottom > desktop.bottom {
+        covered.push(RECT {
+            top: desktop.bottom,
+            ..rect
+        });
+    }
+    covered
+}
+fn mask_covered(image: &mut RgbaImage, origin: POINT, covered: &[RECT]) {
+    for rect in covered {
+        let x0 = (rect.left - origin.x).clamp(0, image.width() as i32) as u32;
+        let y0 = (rect.top - origin.y).clamp(0, image.height() as i32) as u32;
+        let x1 = (rect.right - origin.x).clamp(0, image.width() as i32) as u32;
+        let y1 = (rect.bottom - origin.y).clamp(0, image.height() as i32) as u32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                image.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+    }
+}
+fn rectangles_overlap(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 struct Gdi {
@@ -364,11 +417,58 @@ impl Drop for Gdi {
         }
     }
 }
-fn print_client(hwnd: HWND, (width, height): (u32, u32)) -> Result<RgbaImage> {
+fn read_client(
+    hwnd: HWND,
+    (width, height): (u32, u32),
+    screen: Option<POINT>,
+) -> Result<RgbaImage> {
+    read_client_pixels(
+        hwnd,
+        (width, height),
+        screen.is_some(),
+        |memory, source| unsafe {
+            if let Some(origin) = screen {
+                let left = origin.x.max(GetSystemMetrics(SM_XVIRTUALSCREEN));
+                let top = origin.y.max(GetSystemMetrics(SM_YVIRTUALSCREEN));
+                let right = (origin.x + width as i32).min(
+                    GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                );
+                let bottom = (origin.y + height as i32).min(
+                    GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                );
+                ensure!(right > left && bottom > top, "目标窗口不在可见屏幕内");
+                BitBlt(
+                    memory,
+                    left - origin.x,
+                    top - origin.y,
+                    right - left,
+                    bottom - top,
+                    source,
+                    left,
+                    top,
+                    SRCCOPY | CAPTUREBLT,
+                )?;
+            } else {
+                ensure!(
+                    PrintWindow(hwnd, memory, PRINT_WINDOW_FLAGS(3)).as_bool(),
+                    "后台截图失败，请保持目标窗口可见且未被遮挡"
+                );
+            }
+            Ok(())
+        },
+    )
+}
+fn read_client_pixels(
+    hwnd: HWND,
+    (width, height): (u32, u32),
+    screen: bool,
+    draw: impl FnOnce(HDC, HDC) -> Result<()>,
+) -> Result<RgbaImage> {
     unsafe {
+        let source_window = if screen { HWND::default() } else { hwnd };
         let mut g = Gdi {
-            hwnd,
-            source: GetDC(hwnd),
+            hwnd: source_window,
+            source: GetDC(source_window),
             memory: HDC::default(),
             bitmap: HBITMAP::default(),
             previous: HGDIOBJ::default(),
@@ -380,10 +480,8 @@ fn print_client(hwnd: HWND, (width, height): (u32, u32)) -> Result<RgbaImage> {
         ensure!(!g.bitmap.is_invalid(), "CreateCompatibleBitmap 失败");
         g.previous = SelectObject(g.memory, g.bitmap);
         ensure!(!g.previous.is_invalid(), "SelectObject 失败");
-        ensure!(
-            PrintWindow(hwnd, g.memory, PRINT_WINDOW_FLAGS(3)).as_bool(),
-            "PrintWindow 失败"
-        );
+        PatBlt(g.memory, 0, 0, width as i32, height as i32, BLACKNESS).ok()?;
+        draw(g.memory, g.source)?;
         SelectObject(g.memory, g.previous);
         g.previous = HGDIOBJ::default();
         let mut info = BITMAPINFO {
@@ -410,6 +508,14 @@ fn print_client(hwnd: HWND, (width, height): (u32, u32)) -> Result<RgbaImage> {
                 DIB_RGB_COLORS
             ) == height as i32,
             "GetDIBits 失败"
+        );
+        let black = pixels
+            .chunks_exact(4)
+            .filter(|p| p[..3].iter().all(|v| *v == 0))
+            .count();
+        ensure!(
+            screen || black < width as usize * height as usize,
+            "后台截图返回黑屏，请保持目标窗口可见"
         );
         for p in pixels.chunks_exact_mut(4) {
             p.swap(0, 2);
@@ -1014,6 +1120,176 @@ mod mouse_tests {
     use std::cell::RefCell;
 
     #[test]
+    fn one_pixel_offscreen_edge_masks_only_that_edge_and_preserves_client_coordinates() {
+        let rect = RECT {
+            left: -1,
+            top: 0,
+            right: 2048,
+            bottom: 1152,
+        };
+        let desktop = RECT {
+            left: 0,
+            top: 0,
+            right: 2048,
+            bottom: 1152,
+        };
+        let mut image = RgbaImage::from_pixel(2049, 1152, image::Rgba([17, 31, 81, 255]));
+        mask_covered(
+            &mut image,
+            POINT { x: -1, y: 0 },
+            &outside_desktop(rect, desktop),
+        );
+        assert_eq!(image.get_pixel(0, 600)[3], 0);
+        assert_eq!(image.get_pixel(1, 600).0, [17, 31, 81, 255]);
+        assert_eq!(image.get_pixel(2048, 1151).0, [17, 31, 81, 255]);
+    }
+
+    #[test]
+    fn capture_overlap_handles_other_monitor_edges_and_partial_cover() {
+        let target = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        assert!(!rectangles_overlap(
+            target,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080
+            }
+        ));
+        assert!(rectangles_overlap(
+            target,
+            RECT {
+                left: -10,
+                top: 50,
+                right: 10,
+                bottom: 80
+            }
+        ));
+        assert!(rectangles_overlap(target, target));
+        assert!(!rectangles_overlap(
+            target,
+            RECT {
+                left: -100,
+                top: 1080,
+                right: 0,
+                bottom: 1200
+            }
+        ));
+    }
+
+    unsafe extern "system" fn capture_fixture_proc(
+        hwnd: HWND,
+        message: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> LRESULT {
+        if message == WM_PRINT || message == WM_PRINTCLIENT {
+            let dc = HDC(wp.0 as *mut _);
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 19,
+                bottom: 21,
+            };
+            let brush = CreateSolidBrush(COLORREF(0x00332211));
+            FillRect(dc, &rect, brush);
+            SetPixel(dc, 18, 20, COLORREF(0x00665544));
+            let _ = DeleteObject(brush);
+            return LRESULT(1);
+        }
+        DefWindowProcW(hwnd, message, wp, lp)
+    }
+
+    #[test]
+    fn hidden_gdi_readback_keeps_pixels_and_does_not_change_input_state() {
+        let _dpi = Dpi::enter();
+        let name: Vec<u16> = format!("AutoKeyCapture{}", fastrand::u64(..))
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(capture_fixture_proc),
+                lpszClassName: windows::core::PCWSTR(name.as_ptr()),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let root = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows::core::PCWSTR(name.as_ptr()),
+                windows::core::w!(""),
+                WS_POPUP,
+                -12000,
+                -12000,
+                19,
+                21,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let result = std::panic::catch_unwind(|| {
+                let foreground = GetForegroundWindow();
+                let mut clip = RECT::default();
+                GetClipCursor(&mut clip).unwrap();
+                let binding = WindowBinding::for_hidden_window(root, root);
+                let target = binding.snapshot().unwrap().target().clone();
+                assert!(!client_uncovered(
+                    root,
+                    POINT {
+                        x: -12000,
+                        y: -12000
+                    },
+                    (19, 21)
+                )
+                .unwrap());
+                // Some Windows versions render hidden WM_PRINT clients; others
+                // return black. Either a faithful frame or a failure is valid.
+                if let Ok(frame) = capture_native(&target, &mut || Ok(())) {
+                    assert_eq!(frame.dimensions(), (19, 21));
+                    assert_eq!(frame.get_pixel(0, 0).0, [0x11, 0x22, 0x33, 255]);
+                    assert_eq!(frame.get_pixel(18, 20).0, [0x44, 0x55, 0x66, 255]);
+                }
+                assert!(read_client_pixels(root, (19, 21), false, |_, _| Ok(())).is_err());
+                for _ in 0..16 {
+                    // Explicitly paint only this hidden fixture into the same
+                    // GDI readback path; no user windows or desktop pixels.
+                    let frame = read_client_pixels(root, (19, 21), false, |dc, _| {
+                        SendMessageW(root, WM_PRINTCLIENT, WPARAM(dc.0 as usize), LPARAM(0));
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert_eq!(frame.dimensions(), (19, 21));
+                    assert_eq!(frame.get_pixel(0, 0).0, [0x11, 0x22, 0x33, 255]);
+                    assert_eq!(frame.get_pixel(18, 20).0, [0x44, 0x55, 0x66, 255]);
+                }
+                let mut after = RECT::default();
+                GetClipCursor(&mut after).unwrap();
+                assert_eq!(clip, after);
+                assert_eq!(foreground, GetForegroundWindow());
+                assert!(!IsWindowVisible(root).as_bool());
+                let mut message = MSG::default();
+                assert!(
+                    !PeekMessageW(&mut message, root, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE)
+                        .as_bool()
+                );
+                assert!(
+                    !PeekMessageW(&mut message, root, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE).as_bool()
+                );
+            });
+            DestroyWindow(root).unwrap();
+            UnregisterClassW(windows::core::PCWSTR(name.as_ptr()), None).unwrap();
+            result.unwrap();
+        }
+    }
+
+    #[test]
     fn posted_root_coordinates_are_in_receiver_dpi_space() {
         use crate::input::tests::HiddenWindow;
         let _unaware = Dpi(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) });
@@ -1345,67 +1621,6 @@ mod mouse_tests {
             }
             result.unwrap();
         }
-    }
-
-    #[test]
-    fn capture_resource_retries_are_bounded_and_cancel_before_new_native_call() {
-        let busy_error = || {
-            anyhow::Error::from(windows::core::Error::from_hresult(windows::core::HRESULT(
-                0x800700AAu32 as i32,
-            )))
-        };
-        let mut calls = 0;
-        let mut waits = Vec::new();
-        let result = retry_capture(
-            || {
-                calls += 1;
-                if calls < 3 {
-                    Err(busy_error())
-                } else {
-                    Ok(42)
-                }
-            },
-            |ms| {
-                waits.push(ms);
-                Ok(())
-            },
-        );
-        assert_eq!(result.unwrap(), 42);
-        assert_eq!(calls, 3);
-        assert_eq!(waits, [0, 50, 0, 100, 0]);
-        calls = 0;
-        assert!(retry_capture::<()>(
-            || {
-                calls += 1;
-                Err(busy_error())
-            },
-            |_| Ok(())
-        )
-        .is_err());
-        assert_eq!(calls, 3);
-        calls = 0;
-        assert!(retry_capture::<()>(
-            || {
-                calls += 1;
-                Err(busy_error())
-            },
-            |ms| {
-                ensure!(ms == 0, "cancelled");
-                Ok(())
-            }
-        )
-        .is_err());
-        assert_eq!(calls, 1);
-        calls = 0;
-        assert!(retry_capture::<()>(
-            || {
-                calls += 1;
-                bail!("permission denied")
-            },
-            |_| Ok(())
-        )
-        .is_err());
-        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -1941,7 +2156,12 @@ mod mouse_tests {
                     |_| Ok(()),
                 )
                 .unwrap_err();
-                assert!(transient_capture_error(&error), "fault must be ERROR_BUSY");
+                assert!(
+                    error.chain().any(|cause| cause
+                        .downcast_ref::<windows::core::Error>()
+                        .is_some_and(|e| e.code().0 as u32 == 0x800700AA)),
+                    "fault must be ERROR_BUSY"
+                );
                 // The default path must produce a real fixture action even when
                 // the semantic provider would fail. Exactly one new release.
                 invoke(&delayed);

@@ -93,6 +93,7 @@ pub struct ProfileSwitcher {
 impl ProfileSwitcher {
     pub fn spawn(
         config: Arc<RwLock<Config>>,
+        tasks: Arc<RwLock<crate::workflow::TaskBook>>,
         preferences: Arc<RwLock<AppPreferences>>,
         status: Arc<RwLock<String>>,
     ) -> Result<Self> {
@@ -108,10 +109,13 @@ impl ProfileSwitcher {
         let shared = handle.clone();
         let saved_config = config.read().clone();
         let saved_preferences = preferences.read().clone();
+        let saved_tasks = tasks.read().clone();
         let worker = thread::Builder::new()
             .name("profile-switcher".to_owned())
             .spawn(move || {
                 let mut store = Store {
+                    tasks,
+                    saved_tasks,
                     saved_config,
                     saved_preferences,
                     config,
@@ -120,10 +124,17 @@ impl ProfileSwitcher {
                 while let Ok(command) = receiver.recv() {
                     let started = Instant::now();
                     let (operation, result) = match command {
-                        ProfileCommand::Shutdown => break,
+                        ProfileCommand::Shutdown => {
+                            if let Err(error) = store.flush(&shared) {
+                                crate::logging::log_error("profile_shutdown_save", &error);
+                            }
+                            break;
+                        }
                         ProfileCommand::Autosave => {
-                            let result = store.flush(&shared);
+                            // Clear before the snapshot: edits arriving during disk I/O
+                            // must enqueue another save instead of being lost.
                             shared.autosave_pending.store(false, Ordering::Release);
+                            let result = store.flush(&shared);
                             if result.is_ok() {
                                 continue;
                             }
@@ -201,6 +212,8 @@ impl Drop for ProfileSwitcher {
 type OperationResult = Result<Option<(String, Option<String>)>>;
 
 struct Store {
+    tasks: Arc<RwLock<crate::workflow::TaskBook>>,
+    saved_tasks: crate::workflow::TaskBook,
     config: Arc<RwLock<Config>>,
     preferences: Arc<RwLock<AppPreferences>>,
     saved_config: Config,
@@ -231,8 +244,24 @@ impl Store {
 
     fn flush(&mut self, shared: &ProfileHandle) -> Result<()> {
         let (current, preferences) = self.snapshot(shared);
-        self.save_edits(&current, &preferences.selected_config)?;
-        self.save_preferences(&preferences)
+        let mut errors = Vec::new();
+        if let Err(error) = self.save_edits(&current, &preferences.selected_config) {
+            errors.push(format!("按键配置：{error:#}"));
+        }
+        let tasks = self.tasks.read().clone();
+        if tasks != self.saved_tasks {
+            match crate::workflow::store::save(&tasks) {
+                Ok(()) => self.saved_tasks = tasks,
+                Err(error) => errors.push(format!("任务：{error:#}")),
+            }
+        }
+        if let Err(error) = self.save_preferences(&preferences) {
+            errors.push(format!("设置：{error:#}"));
+        }
+        if !errors.is_empty() {
+            bail!(errors.join("；"));
+        }
+        Ok(())
     }
 
     fn select(
@@ -240,7 +269,7 @@ impl Store {
         shared: &ProfileHandle,
         before: &(Config, AppPreferences),
         name: &str,
-        next: Config,
+        mut next: Config,
     ) -> Result<AppPreferences> {
         let _edit = shared.edit_gate.lock();
         let mut configuration = self.config.write();
@@ -248,6 +277,7 @@ impl Store {
         if *configuration != before.0 || preferences.selected_config != before.1.selected_config {
             bail!("处理期间按键配置已编辑，未覆盖，请重试");
         }
+        next.workflow = Default::default();
         self.saved_config = next.clone();
         *configuration = next;
         preferences.selected_config = name.to_owned();
@@ -345,14 +375,45 @@ mod tests {
         }
         let _cleanup = Cleanup(root, previous);
         config::initialize_store().unwrap();
+        let corrupt = config::config_directory().join("待修复.json");
+        std::fs::write(&corrupt, "invalid").unwrap();
+        let migrated = crate::workflow::store::load().unwrap();
+        assert!(migrated.tasks.is_empty());
+        assert!(crate::workflow::store::migration_note().contains("待修复"));
+        let repaired = Config {
+            workflow: crate::workflow::TaskBook {
+                tasks: vec![crate::workflow::Task {
+                    name: "保留的旧任务".into(),
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        };
+        std::fs::write(&corrupt, serde_json::to_vec(&repaired).unwrap()).unwrap();
+        assert_eq!(
+            crate::workflow::store::load().unwrap().tasks[0].name,
+            "保留的旧任务"
+        );
+        assert!(crate::workflow::store::migration_note().is_empty());
+        std::fs::remove_file(corrupt).unwrap();
         let config = Arc::new(RwLock::new(Config::default()));
         for name in ["a", "b"] {
             config::save_named_config(name, &config).unwrap();
         }
         let preferences = Arc::new(RwLock::new(AppPreferences::default()));
         let status = Arc::new(RwLock::new(String::new()));
-        let worker =
-            ProfileSwitcher::spawn(config.clone(), preferences.clone(), status.clone()).unwrap();
+        let tasks = Arc::new(RwLock::new(crate::workflow::TaskBook::default()));
+        let worker = ProfileSwitcher::spawn(
+            config.clone(),
+            tasks.clone(),
+            preferences.clone(),
+            status.clone(),
+        )
+        .unwrap();
+        tasks.write().tasks.push(crate::workflow::Task {
+            name: "独立任务".into(),
+            ..Default::default()
+        });
         let handle = worker.handle();
         let edit = handle.edit_gate.lock();
         for _ in 0..20 {
@@ -365,6 +426,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(handle.revision(), 20, "each queued press must be processed");
+        assert_eq!(tasks.read().tasks[0].name, "独立任务");
         handle
             .flush()
             .recv_timeout(Duration::from_secs(5))
@@ -372,11 +434,17 @@ mod tests {
             .unwrap();
         {
             let _edit = handle.edit_gate.lock();
+            let persisted: crate::workflow::TaskBook = serde_json::from_slice(
+                &std::fs::read(config::app_directory().join("tasks.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(persisted, *tasks.read());
             assert_eq!(preferences.read().selected_config, "b");
             assert_eq!(config::load_preferences().selected_config, "b");
             config.write().keys[0].base_delay = 777;
         }
         assert!(handle.request_next());
+        let deadline = Instant::now() + Duration::from_secs(5);
         while handle.revision() < 21 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
@@ -397,6 +465,26 @@ mod tests {
         let before = config.read().clone();
         std::fs::write(config::config_directory().join("a.json"), "invalid JSON").unwrap();
         assert!(handle.request_next());
+        // Even a failed automatic-profile save must not suppress task persistence.
+        config.write().keys[0].base_delay = 888;
+        std::fs::write(
+            config::config_directory().join(format!("{}.json", config::DEFAULT_CONFIG_NAME)),
+            "invalid JSON",
+        )
+        .unwrap();
+        tasks.write().tasks[0].name = "独立保存成功".into();
+        assert!(handle
+            .flush()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_err());
+        let saved: crate::workflow::TaskBook = serde_json::from_slice(
+            &std::fs::read(config::app_directory().join("tasks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.tasks[0].name, "独立保存成功");
+        // Restore the automatic snapshot so the remaining assertions test switching.
+        *config.write() = before.clone();
         drop(worker); // drains all prior requests before shutting down
         assert_eq!(handle.revision(), 21);
         assert_eq!(*config.read(), before);
@@ -412,8 +500,13 @@ mod tests {
             config::config_directory().join(format!("{}.json", config::DEFAULT_CONFIG_NAME));
         std::fs::remove_file(&default_path).unwrap();
         std::fs::create_dir(&default_path).unwrap();
-        let worker =
-            ProfileSwitcher::spawn(config.clone(), preferences.clone(), status.clone()).unwrap();
+        let worker = ProfileSwitcher::spawn(
+            config.clone(),
+            Arc::new(RwLock::new(Default::default())),
+            preferences.clone(),
+            status.clone(),
+        )
+        .unwrap();
         let handle = worker.handle();
         config.write().keys[0].base_delay = 888;
         handle.load("b".into());
@@ -451,8 +544,13 @@ mod tests {
         config::initialize_store().unwrap();
         assert!(!config::config_directory().join("deleted.json").exists());
 
-        let worker =
-            ProfileSwitcher::spawn(config.clone(), preferences.clone(), status.clone()).unwrap();
+        let worker = ProfileSwitcher::spawn(
+            config.clone(),
+            Arc::new(RwLock::new(Default::default())),
+            preferences.clone(),
+            status.clone(),
+        )
+        .unwrap();
         let handle = worker.handle();
         handle
             .flush()
@@ -479,5 +577,30 @@ mod tests {
         assert_eq!(preferences.read().selected_config, "b");
         assert!(config::config_directory().join("b.json").exists());
         assert!(status.read().contains("删除配置失败"));
+        // Overlay shutdown comes after the GUI's last flush. Final preference
+        // changes still persist, including a hidden overlay on a left monitor.
+        {
+            let mut preferences = preferences.write();
+            preferences.overlay_visible = false;
+            preferences.overlay_position = Some([-1250, 200]);
+        }
+        drop(worker);
+        let restored = config::load_preferences();
+        assert!(!restored.overlay_visible);
+        assert_eq!(restored.overlay_position, Some([-1250, 200]));
+        let worker = ProfileSwitcher::spawn(
+            config.clone(),
+            Arc::new(RwLock::new(Default::default())),
+            preferences.clone(),
+            status.clone(),
+        )
+        .unwrap();
+        preferences.write().overlay_visible = true;
+        drop(worker);
+        assert!(config::load_preferences().overlay_visible);
+        assert_eq!(
+            config::load_preferences().overlay_position,
+            Some([-1250, 200])
+        );
     }
 }
